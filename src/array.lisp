@@ -18,6 +18,17 @@
 ;;;
 ;;; Arrays are immutable: a vector handed to MAKE-TYPED-ARROW-ARRAY is
 ;;; shared, not copied, and must not be modified afterwards.
+;;;
+;;; Foreign storage: DATA, VALIDITY and OFFSETS of a :FIXED, :BOOL or
+;;; :VARLEN array may instead be buffer-protocol buffers (:FOREIGN or
+;;; :STATIC), e.g. views of an array imported over the Arrow C Data
+;;; Interface (arrow-protocol/c-data). OFFSET (elements; bits for bitmaps)
+;;; then says where the array starts in them, as in C Data's ArrowArray, and
+;;; utf8 / binary offsets need not start at 0. Lisp storage always has
+;;; OFFSET 0. Every accessor works on both; COPY-ARROW-ARRAY copies foreign
+;;; storage into Lisp vectors (one memcpy per buffer) and RELEASE-ARROW drops
+;;; the buffers' references (a released array signals
+;;; STACK-BUFFER:BUFFER-RELEASED-ERROR on access).
 
 (defun %storage-kind (spec)
   (cond ((%type-element spec) :fixed)
@@ -34,6 +45,7 @@
   (validity nil :read-only t)
   (data nil :read-only t)
   (offsets nil :read-only t)
+  (offset 0 :type (integer 0) :read-only t)
   (%boxed nil))
 
 (setf (documentation 'arrow-array-data 'function)
@@ -46,7 +58,36 @@
       (documentation 'arrow-array-offsets 'function)
       "utf8 / binary: (signed-byte 32) offsets into ARROW-ARRAY-DATA, LENGTH + 1 entries."
       (documentation 'arrow-array-kind 'function)
-      "Storage kind: :FIXED, :BOOL, :VARLEN or :BOXED.")
+      "Storage kind: :FIXED, :BOOL, :VARLEN or :BOXED."
+      (documentation 'arrow-array-offset 'function)
+      "Offset of the array's first element in its foreign buffers (elements,
+       bits for bitmaps); always 0 for Lisp storage.")
+
+(declaim (inline %bufferp))
+(defun %bufferp (x) (stack-buffer:bufferp x))
+
+(defun arrow-array-foreign-p (array)
+  "True when some of ARRAY's buffers are buffer-protocol buffers (foreign or
+   static memory) rather than Lisp vectors."
+  (or (%bufferp (arrow-array-data array))
+      (%bufferp (arrow-array-validity array))
+      (%bufferp (arrow-array-offsets array))))
+
+(declaim (inline %slot-ref))
+(defun %slot-ref (storage index)
+  "Element INDEX of a Lisp vector or a buffer."
+  (if (%bufferp storage)
+      (stack-buffer:buffer-ref storage index)
+      (aref storage index)))
+
+(defun %bitmap-bit-p (bitmap index)
+  "Bit INDEX (LSB-first) of an octet vector or a :U8 buffer."
+  (if (%bufferp bitmap)
+      (logbitp (logand index 7) (stack-buffer:buffer-ref bitmap (ash index -3)))
+      (%bit-set-p bitmap index)))
+
+(defun %storage-pointer (buffer &optional (octet-offset 0))
+  (cffi:inc-pointer (stack-buffer:buffer-pointer buffer) octet-offset))
 
 (defmethod print-object ((a arrow-array) stream)
   (print-unreadable-object (a stream :type t :identity t)
@@ -70,16 +111,27 @@
   (let ((validity (arrow-array-validity array)))
     (if (eq (arrow-array-kind array) :boxed)
         (eq (svref (arrow-array-data array) index) :null)
-        (and validity (not (%bit-set-p validity index))))))
+        (and validity
+             (not (%bitmap-bit-p validity (+ index (arrow-array-offset array))))))))
+
+(defun %varlen-bounds (array index)
+  (let ((offsets (arrow-array-offsets array))
+        (j (+ index (arrow-array-offset array))))
+    (values (%slot-ref offsets j) (%slot-ref offsets (1+ j)))))
 
 (defun %varlen-ref (array index)
-  (let* ((offsets (arrow-array-offsets array))
-         (a (aref offsets index))
-         (z (aref offsets (1+ index)))
-         (data (arrow-array-data array)))
-    (if (eq (type-head (arrow-array-type array)) :utf8)
-        (babel:octets-to-string data :start a :end z :encoding :utf-8)
-        (subseq data a z))))
+  (multiple-value-bind (a z) (%varlen-bounds array index)
+    (let ((data (arrow-array-data array))
+          (utf8 (eq (type-head (arrow-array-type array)) :utf8)))
+      (cond ((not (%bufferp data))
+             (if utf8
+                 (babel:octets-to-string data :start a :end z :encoding :utf-8)
+                 (subseq data a z)))
+            (utf8 (if (= a z)
+                      ""
+                      (cffi:foreign-string-to-lisp (%storage-pointer data a)
+                                                   :count (- z a) :encoding :utf-8)))
+            (t (stack-buffer:foreign-to-vector (%storage-pointer data a) (- z a)))))))
 
 (defun array-ref (array index)
   "The value at INDEX: a Lisp number, T / NIL, string, octet vector, nested
@@ -89,19 +141,23 @@
       ((eq kind :boxed) (svref (arrow-array-data array) index))
       ((array-null-p array index) :null)
       (t (ecase kind
-           (:fixed (aref (arrow-array-data array) index))
-           (:bool (%bit-set-p (arrow-array-data array) index))
+           (:fixed (%slot-ref (arrow-array-data array) (+ index (arrow-array-offset array))))
+           (:bool (%bitmap-bit-p (arrow-array-data array) (+ index (arrow-array-offset array))))
            (:varlen (%varlen-ref array index)))))))
 
 (defun array-value-octets (array index)
-  "utf8 / binary: (values octets start end) of the value at INDEX, no copy.
+  "utf8 / binary: (values octets start end) of the value at INDEX, no copy
+   for Lisp storage (a fresh octet vector, START 0, for foreign storage).
    NIL for a null."
   (unless (eq (arrow-array-kind array) :varlen)
     (error 'arrow-type-error
            :message (format nil "~S is not a utf8 / binary array" (arrow-array-type array))))
   (unless (array-null-p array index)
-    (let ((offsets (arrow-array-offsets array)))
-      (values (arrow-array-data array) (aref offsets index) (aref offsets (1+ index))))))
+    (multiple-value-bind (a z) (%varlen-bounds array index)
+      (let ((data (arrow-array-data array)))
+        (if (%bufferp data)
+            (values (stack-buffer:foreign-to-vector (%storage-pointer data a) (- z a)) 0 (- z a))
+            (values data a z))))))
 
 (defun arrow-array-values (array)
   "A SIMPLE-VECTOR of ARRAY's values with :NULL for nulls (built once, cached).
@@ -119,7 +175,8 @@
   (arrow-array-null-count array))
 
 (defun validity-bitmap (array)
-  "LSB-first packed bits, 1 = valid. NIL if no nulls."
+  "LSB-first packed bits, 1 = valid, as an octet vector starting at the
+   array's first element. NIL if no nulls."
   (if (eq (arrow-array-kind array) :boxed)
       (when (plusp (arrow-array-null-count array))
         (let* ((vals (arrow-array-data array))
@@ -130,7 +187,10 @@
             (unless (eq (svref vals i) :null)
               (setf (aref bytes (ash i -3)) (logior (aref bytes (ash i -3))
                                                     (ash 1 (logand i 7))))))))
-      (arrow-array-validity array)))
+      (let ((v (arrow-array-validity array)))
+        (if (or (null v) (and (not (%bufferp v)) (zerop (arrow-array-offset array))))
+            v
+            (%bitmap-octets v (arrow-array-offset array) (arrow-array-length array))))))
 
 ;;; Construction from Lisp values
 
@@ -266,7 +326,45 @@
              :message (format nil "validity must be an octet vector of at least ~D octets"
                               (ceiling n 8))))))
 
-(defun make-typed-arrow-array (type data &key validity null-count offsets length)
+(defun %make-buffer-array (spec kind data validity null-count offsets length offset)
+  "MAKE-TYPED-ARROW-ARRAY over buffer-protocol buffers (no copy, no rebasing)."
+  (let* ((et (%type-element spec))
+         (n (or length
+                (ecase kind
+                  (:fixed (- (stack-buffer:buffer-length data) offset))
+                  (:bool (- (* 8 (stack-buffer:buffer-length data)) offset))
+                  (:varlen (- (stack-buffer:buffer-length offsets) offset 1))))))
+    (flet ((bad (what) (error 'arrow-type-error
+                              :message (format nil "~S: ~A" spec what)))
+           (size (x) (if (%bufferp x) (stack-buffer:buffer-length x) (length x)))
+           (bytes (k) (ceiling (+ offset k) 8)))
+      (ecase kind
+        (:fixed
+         (unless (and (eq (stack-buffer:buffer-element-type data) et)
+                      (>= (stack-buffer:buffer-length data) (+ offset n)))
+           (bad (format nil "data must be a ~S buffer of ≥ ~D elements" et (+ offset n)))))
+        (:bool
+         (unless (and (eq (stack-buffer:buffer-element-type data) :u8)
+                      (>= (stack-buffer:buffer-length data) (bytes n)))
+           (bad "data must be a :U8 bitmap buffer")))
+        (:varlen
+         (unless (and offsets (>= (size offsets) (+ offset n 1))
+                      (if (%bufferp offsets)
+                          (eq (stack-buffer:buffer-element-type offsets) :i32)
+                          (typep offsets '(simple-array (signed-byte 32) (*))))
+                      (eq (stack-buffer:buffer-element-type data) :u8))
+           (bad "utf8 / binary need a :U8 data buffer and :I32 offsets of OFFSET + LENGTH + 1"))))
+      (when (and validity (< (size validity) (bytes n)))
+        (bad "validity bitmap too short"))
+      (let ((nulls (cond (null-count null-count)
+                         ((null validity) 0)
+                         (t (loop for i from offset below (+ offset n)
+                                  count (not (%bitmap-bit-p validity i)))))))
+        (%%make-arrow-array :type spec :kind kind :length n :null-count nulls
+                            :validity (when (plusp nulls) validity)
+                            :data data :offsets offsets :offset offset)))))
+
+(defun make-typed-arrow-array (type data &key validity null-count offsets length (offset 0))
   "An ARROW-ARRAY sharing DATA (no copy).
    - fixed-width TYPE: DATA a vector specialized for the type's element type
      (e.g. (simple-array double-float (*)) for :float64; a SIMPLE-VECTOR where
@@ -277,7 +375,22 @@
      LENGTH + 1 entries (rebased to start at 0 if needed).
    - any other type: DATA a SIMPLE-VECTOR of Lisp values with :NULL.
    VALIDITY is an octet bitmap (1 = valid) or NIL; NULL-COUNT is computed
-   from it when not given."
+   from it when not given.
+   DATA (and VALIDITY, OFFSETS) may instead be buffer-protocol buffers
+   (:FOREIGN or :STATIC: a :BOOL / validity bitmap a :U8 buffer, utf8 /
+   binary offsets :I32): the array then takes over one reference to each
+   (RELEASE-ARROW drops it), and OFFSET says where it starts in them
+   (elements, bits for bitmaps), as an Arrow C Data ArrowArray does."
+  (let* ((spec (normalize-arrow-type type))
+         (kind (%storage-kind spec)))
+    (when (%bufferp data)
+      (when (eq kind :boxed)
+        (error 'arrow-type-error
+               :message (format nil "~S has no buffer storage (boxed values)" spec)))
+      (return-from make-typed-arrow-array
+        (%make-buffer-array spec kind data validity null-count offsets length offset)))
+    (unless (zerop offset)
+      (error 'arrow-type-error :message "OFFSET applies to buffer storage only")))
   (let* ((spec (normalize-arrow-type type))
          (kind (%storage-kind spec))
          (et (%type-element spec))
@@ -341,7 +454,8 @@
 
 (defun %concat-arrays (type arrays)
   "One ARROW-ARRAY of TYPE holding ARRAYS' values in order."
-  (let* ((spec (normalize-arrow-type type))
+  (let* ((arrays (mapcar #'copy-arrow-array arrays))
+         (spec (normalize-arrow-type type))
          (kind (%storage-kind spec))
          (n (loop for a in arrays sum (arrow-array-length a)))
          (nulls (loop for a in arrays sum (arrow-array-null-count a)))

@@ -1,11 +1,11 @@
 (defsystem "arrow-protocol"
-  :version "0.2.0"
+  :version "0.3.0"
   :description "CLOS Apache Arrow / Parquet for cl-stack; implements serdes-protocol :arrow / :parquet"
   :author "egao1980"
   :license "MIT"
   :depends-on ("babel" "cffi" "serdes-protocol" "encoding-protocol"
                (:version "compression-protocol" "0.3.0")
-               (:version "buffer-protocol" "0.1.0"))
+               (:version "buffer-protocol" "0.2.0"))
   :properties (:cl-repo
                (:ci (:with ("cl-stack-snappy" "cl-stack-zstd" "cl-stack-brotli"
                             "compression-backend-chipz" "crypto-backend-ironclad"))))
@@ -17,6 +17,7 @@
                (:file "buffers")
                (:file "array")
                (:file "table")
+               (:file "storage")
                (:file "flatbuffers")
                (:file "ipc")
                (:file "rle")
@@ -29,8 +30,21 @@
                (:file "serdes"))
   :in-order-to ((test-op (test-op "arrow-protocol/tests"))))
 
+(defsystem "arrow-protocol/c-data"
+  :description "Arrow C Data and C Stream Interface: zero-copy import, export to C consumers"
+  :depends-on ("arrow-protocol" "cffi" "babel" "uiop" "bordeaux-threads"
+               (:version "buffer-protocol" "0.2.0"))
+  :serial t
+  :pathname "src/c-data"
+  :components ((:file "package")
+               (:file "structs")
+               (:file "format")
+               (:file "import")
+               (:file "export")))
+
 (defsystem "arrow-protocol/tests"
-  :depends-on ("arrow-protocol" "serdes-protocol" "compression-backend-chipz" "rove")
+  :depends-on ("arrow-protocol" "arrow-protocol/c-data" "serdes-protocol"
+               "compression-backend-chipz" "rove")
   :pathname "tests"
   :serial t
   :components ((:file "package")
@@ -39,7 +53,8 @@
                (:file "parquet-test")
                (:file "serdes-test")
                (:file "fixture-test")
-               (:file "typed-test"))
+               (:file "typed-test")
+               (:file "c-data-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))

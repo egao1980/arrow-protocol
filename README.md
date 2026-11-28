@@ -39,6 +39,43 @@ Missing values are `:null` (boolean `nil` stays false). Timestamps are epoch int
 
 IPC write copies each typed buffer into the message body with one `memcpy` ([`buffer-protocol`](https://github.com/egao1980/buffer-protocol)), and IPC read copies each body buffer out the same way. On a big-endian host, or on ABCL (whose CFFI copies a vector instead of pinning it, and whose arrays box floats and 64-bit integers), the same functions run a per-element little-endian loop with identical output.
 
+**Foreign storage.** A fixed-width, bool, utf8 or binary array may keep its buffers in foreign or static memory as [`buffer-protocol`](https://github.com/egao1980/buffer-protocol) buffers, with an Arrow-style `arrow-array-offset`. Every accessor and IPC / Parquet encode work on it. `copy-arrow-array a &key storage` (or `copy-arrow` for batches / tables) copies the buffers with one `memcpy` each, into Lisp vectors (`:lisp`) or 64-byte-aligned foreign memory (`:foreign`). `release-arrow` / `with-arrow-storage` drop the references; reading a released array signals `stack-buffer:buffer-released-error`.
+
+### Arrow C Data Interface: `arrow-protocol/c-data`
+
+```lisp
+(asdf:load-system "arrow-protocol/c-data")   ; package stack-arrow-c
+
+;; import: zero-copy views, the producer's release runs once, at scope exit
+(stack-arrow-c:with-imported-arrow (batch (stack-arrow-c:import-record-batch array-ptr schema-ptr))
+  (arrow-protocol:array-ref (first (arrow-protocol:arrow-record-batch-columns batch)) 0))
+
+;; export: the consumer owns the structs and calls release (any thread)
+(stack-arrow-c:export-arrow-schema (arrow-protocol:arrow-table-schema table) schema-ptr)
+(stack-arrow-c:export-record-batch batch array-ptr :start 0 :length 2048)
+(stack-arrow-c:export-arrow-stream table stream-ptr)
+```
+
+| | |
+|--|--|
+| `c-arrow-schema`, `c-arrow-array`, `c-arrow-array-stream` | the C structs (`(cffi:with-foreign-object (p '(:struct stack-arrow-c:c-arrow-array)))`) |
+| `format-to-type` / `type-to-format` | format strings ⇄ type specs, every arrow-protocol type (`tsu:UTC`, `d:p,s[,bits]`, `w:n`, `+l`, `+s`, `+m`, ...) |
+| `import-arrow-array ptr schema`, `import-record-batch ptr schema`, `import-arrow-columns ptr schema &key select` | move the struct into Lisp memory, view its buffers; `schema` is an ArrowSchema pointer, an `arrow-schema` / field / type, or `parse-c-schema`'s result |
+| `import-arrow-schema ptr`, `import-arrow-field ptr` | Lisp schema; releases the C schema unless `:release nil` |
+| `import-arrow-stream ptr`, `map-arrow-stream fn ptr`, `do-arrow-stream` | ArrowArrayStream → table, or one batch at a time |
+| `with-imported-arrow`, `import-release-count` | scoped release; producer releases called so far |
+| `export-arrow-array`, `export-record-batch`, `export-arrow-schema`, `export-arrow-stream` | fill a struct the consumer then owns |
+| `export-live-count`, `export-release-count` | exported structs not yet released; release callbacks run |
+
+What is shared and what is copied:
+
+| direction | zero-copy | copied |
+|--|--|--|
+| import | int8…uint64, float32/64, date, time, timestamp, duration, bool, utf8, binary; large utf8 / binary share the data, copy only the offsets | string / binary views (`vu` / `vz` → utf8 / binary), decimal, fixed-size binary, float16, null, list, struct, map, dictionary-encoded columns (decoded to the value type): arrow-protocol stores those as boxed Lisp values |
+| export | buffers already `:static` / `:foreign` (imported arrays, `copy-arrow-array :storage :foreign`) | Lisp vectors (the GC may move them): one `memcpy` per buffer into 64-byte-aligned memory; boxed columns are encoded into fresh buffers |
+
+Ownership follows the spec: an imported struct is moved (its `release` set to NULL), every view of it shares one buffer-protocol owner, and the producer's `release` runs exactly once, with the last `release-arrow` (a finalizer is only a backstop, and warns `stack-buffer:buffer-leaked`). An export's `private_data` is a handle-table id; its `release` callback takes a lock, frees and drops references, and never signals, so a consumer may call it from any thread. `offset`, `null_count = -1` and NULL validity buffers are honoured both ways; unsupported formats (intervals, unions, run-end encoded, list views) signal `arrow-unsupported-type` only when that column is imported.
+
 **Write defaults:** parquet uses dictionary + snappy when `cl-stack-snappy` is loaded, else uncompressed. Nested write is compliant 3-level LIST. Encryption is `AES_GCM_V1` via `crypto-protocol` (`:footer-key`).
 
 Parquet footer field 5 (`key_value_metadata`) stores **`ARROW:schema`** by default — base64 of the IPC schema message, same convention as pyarrow / Arrow C++ `store_schema()`. `:store-schema nil` omits it; decode then uses the SchemaElement tree. `parquet-schema` / `parquet-key-value-metadata` read the footer only.
@@ -47,7 +84,7 @@ Parquet footer field 5 (`key_value_metadata`) stores **`ARROW:schema`** by defau
 
 **Soft natives:** `cl-stack-snappy` / `cl-stack-zstd` / `cl-stack-brotli` / chipz+salza2 (gzip). Missing decode codec → `arrow-unsupported-type`.
 
-Deferred: Arrow dictionary/union/extension, Flight, C Data Interface, `AES_GCM_CTR_V1`, KMS.
+Deferred: Arrow dictionary/union/extension in IPC, Flight, C Device Interface, `AES_GCM_CTR_V1`, KMS.
 
 CI: canned [`cl-repository`](https://github.com/egao1980/cl-repository) (`test-system.yml` / `publish-source.yml`). Deps from `ghcr.io/egao1980/cl-systems`.
 

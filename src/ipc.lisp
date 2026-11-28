@@ -152,17 +152,39 @@
   (list octets :u8 n))
 
 (defun %write-chunk (out pos chunk)
+  "VECTOR may be a buffer-protocol buffer (foreign storage): one memcpy into
+   OUT, or a per-element pass where *BULK-COPY* is off."
   (destructuring-bind (vector et count) chunk
-    (if (eq et :u8)
-        (replace out vector :start1 pos :end2 count)
-        (%elements-to-octets vector out pos et :count count))))
+    (cond ((stack-buffer:bufferp vector)
+           (if (and *bulk-copy* (typep out 'octets))
+               (when (plusp count)
+                 (cffi:with-pointer-to-vector-data (p out)
+                   (stack-buffer:memcpy (cffi:inc-pointer p pos) (stack-buffer:buffer-pointer vector)
+                                        (* count (stack-buffer:element-size et)))))
+               (let ((size (stack-buffer:element-size et)))
+                 (dotimes (i count)
+                   (%write-element-le out (+ pos (* i size)) et (stack-buffer:buffer-ref vector i))))))
+          ((eq et :u8)
+           (replace out vector :start1 pos :end2 count))
+          (t (%elements-to-octets vector out pos et :count count)))))
+
+(defun %ipc-ready (array)
+  "ARRAY, or a Lisp copy when its foreign storage does not start at element 0
+   (IPC buffers always start at their first value)."
+  (if (and (arrow-array-foreign-p array)
+           (or (plusp (arrow-array-offset array))
+               (and (eq (arrow-array-kind array) :varlen)
+                    (/= 0 (%slot-ref (arrow-array-offsets array) 0)))))
+      (copy-arrow-array array)
+      array))
 
 (defun %append-buffers (acc nodes buffers body-chunks array)
   "Push ARRAY's field nodes, buffer descriptors and body chunks (all three
    lists in reverse order) and return them. BUFFERS entries are
    (offset length) relative to the body start."
   (declare (ignore acc))
-  (let* ((n (arrow-array-length array))
+  (let* ((array (%ipc-ready array))
+         (n (arrow-array-length array))
          (nulls (arrow-array-null-count array))
          (spec (arrow-array-type array))
          (head (type-head spec)))
@@ -177,7 +199,8 @@
            (empty () (%octet-chunk (make-array 0 :element-type '(unsigned-byte 8)))))
       (add (if (zerop nulls)
                (empty)
-               (%octet-chunk (validity-bitmap array) (ceiling n 8))))
+               (%octet-chunk (or (arrow-array-validity array) (validity-bitmap array))
+                             (ceiling n 8))))
       (case (arrow-array-kind array)
         (:fixed
          (add (list (arrow-array-data array) (%type-element spec) n)))
@@ -186,7 +209,7 @@
         (:varlen
          (let ((offsets (arrow-array-offsets array)))
            (add (list offsets :i32 (1+ n)))
-           (add (%octet-chunk (arrow-array-data array) (aref offsets n)))))
+           (add (%octet-chunk (arrow-array-data array) (%slot-ref offsets n)))))
         (t
          (case head
            ((:null)

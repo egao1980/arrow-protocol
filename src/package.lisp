@@ -41,6 +41,13 @@
            #:arrow-array-validity
            #:arrow-array-data
            #:arrow-array-offsets
+           #:arrow-array-offset
+           #:arrow-array-foreign-p
+           #:copy-arrow-array
+           #:copy-arrow
+           #:release-arrow
+           #:arrow-released-p
+           #:with-arrow-storage
 
            #:column-builder
            #:make-column-builder
