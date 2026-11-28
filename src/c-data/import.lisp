@@ -65,21 +65,6 @@
     (dotimes (k octets (%signed u (* 8 octets)))
       (setf u (logior u (ash (cffi:mem-aref pointer :uint8 k) (* 8 k)))))))
 
-(defun %half-to-single (h)
-  (let ((sign (if (logbitp 15 h) -1 1))
-        (e (ldb (byte 5 10) h))
-        (m (ldb (byte 10 0) h)))
-    (cond ((= e 31) (if (zerop m)
-                        (if (= sign 1)
-                            #+sbcl sb-ext:single-float-positive-infinity
-                            #-sbcl (/ 1f0 0f0)
-                            #+sbcl sb-ext:single-float-negative-infinity
-                            #-sbcl (/ -1f0 0f0))
-                        (error 'arrow:arrow-unsupported-type :feature :float16
-                                                             :message "float16 NaN has no Lisp value")))
-          ((zerop e) (* sign (scale-float (float m 1f0) -24)))
-          (t (* sign (scale-float (float (+ 1024 m) 1f0) (- e 25)))))))
-
 (defun %int-at (pointer element-type j)
   (ecase element-type
     (:i8 (cffi:mem-aref pointer :int8 j)) (:u8 (cffi:mem-aref pointer :uint8 j))
@@ -169,7 +154,7 @@
                               (buf:foreign-to-vector src len)))))))
             (:null (arrow:make-arrow-array type (make-array n :initial-element :null)))
             (:float16
-             (boxed (lambda (j) (%half-to-single (cffi:mem-aref (ptr 1) :uint16 j)))))
+             (boxed (lambda (j) (arrow::%half-to-single (cffi:mem-aref (ptr 1) :uint16 j)))))
             (:decimal
              (let ((w (c-field-arg cf)) (scale (third type)))
                (let ((arrow::*check-decimal-precision* nil))

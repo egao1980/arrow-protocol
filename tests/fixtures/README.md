@@ -7,3 +7,7 @@ Frozen pyarrow 25 dumps. Lisp owns the `.sexp` expected rows. Do not regenerate 
 rationals (each value as `Fraction(Decimal)`), so the expected values do not
 come from arrow-protocol. Decimal cells are the decimal's value: 123.45 is
 `12345/100`.
+
+`defaults.arrow`, `large-string.arrow`, `snappy-dict.parquet`, `temporal.parquet`:
+pyarrow 26.0.1, `uv run --with pyarrow==26.0.1 python -I gen-xcheck.py <dir>`
+(regressions found by the pyarrow cross-check; see `xcheck-test.lisp`).

@@ -193,3 +193,38 @@
               (setf (aref dst (ash j -3)) (logior (aref dst (ash j -3)) (ash 1 (logand j 7))))
               (setf (aref dst (ash j -3)) (logandc2 (aref dst (ash j -3)) (ash 1 (logand j 7))))))))
   dst)
+
+;;; IEEE binary16 (Arrow float16), shared by IPC and the C Data Interface
+
+(defun %single-to-half (x)
+  "IEEE binary16 bits of real X (round to nearest; overflow → infinity)."
+  (let* ((r (rational x))
+         (s (if (minusp r) #x8000 0))
+         (a (abs r)))
+    (if (zerop a)
+        s
+        (multiple-value-bind (m e) (integer-decode-float (float a 1d0))
+          (let ((exp (+ e (integer-length m) -1)))   ; 2^exp <= a < 2^(exp+1)
+            (cond ((> exp 15) (logior s #x7c00))
+                  ((>= exp -14)
+                   (let ((mant (round (* a (expt 2 (- 10 exp))))))
+                     (when (= mant 2048) (setf mant 1024) (incf exp))
+                     (if (> exp 15)
+                         (logior s #x7c00)
+                         (logior s (ash (+ exp 15) 10) (- mant 1024)))))
+                  (t (logior s (round (* a (expt 2 24)))))))))))
+
+(defun %half-to-single (h)
+  (let ((sign (if (logbitp 15 h) -1 1))
+        (e (ldb (byte 5 10) h))
+        (m (ldb (byte 10 0) h)))
+    (cond ((= e 31) (if (zerop m)
+                        (if (= sign 1)
+                            #+sbcl sb-ext:single-float-positive-infinity
+                            #-sbcl (/ 1f0 0f0)
+                            #+sbcl sb-ext:single-float-negative-infinity
+                            #-sbcl (/ -1f0 0f0))
+                        (error 'arrow-unsupported-type :feature :float16
+                                                             :message "float16 NaN has no Lisp value")))
+          ((zerop e) (* sign (scale-float (float m 1f0) -24)))
+          (t (* sign (scale-float (float (+ 1024 m) 1f0) (- e 25)))))))

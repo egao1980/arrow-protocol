@@ -138,24 +138,6 @@
             (unless (eq (svref values i) :null)
               (setf (aref bits (ash i -3)) (logior (aref bits (ash i -3)) (ash 1 (logand i 7))))))))))
 
-(defun %single-to-half (x)
-  "IEEE binary16 bits of real X (round to nearest; overflow → infinity)."
-  (let* ((r (rational x))
-         (s (if (minusp r) #x8000 0))
-         (a (abs r)))
-    (if (zerop a)
-        s
-        (multiple-value-bind (m e) (integer-decode-float (float a 1d0))
-          (let ((exp (+ e (integer-length m) -1)))   ; 2^exp <= a < 2^(exp+1)
-            (cond ((> exp 15) (logior s #x7c00))
-                  ((>= exp -14)
-                   (let ((mant (round (* a (expt 2 (- 10 exp))))))
-                     (when (= mant 2048) (setf mant 1024) (incf exp))
-                     (if (> exp 15)
-                         (logior s #x7c00)
-                         (logior s (ash (+ exp 15) 10) (- mant 1024)))))
-                  (t (logior s (round (* a (expt 2 24)))))))))))
-
 (defun %fixed-octets (values width encode)
   (let ((out (make-array (* width (length values)) :element-type '(unsigned-byte 8) :initial-element 0)))
     (dotimes (i (length values) out)
@@ -200,7 +182,7 @@
                                                                 (replace o v :start1 p))))))))
             (:float16
              (emit (list vptr (%octets-ptr h (%fixed-octets values 2
-                                                            (lambda (v o p) (%put-le o p 2 (%single-to-half v))))))))
+                                                            (lambda (v o p) (%put-le o p 2 (arrow::%single-to-half v))))))))
             (:list
              (let* ((offsets (%offsets-of values #'length))
                     (child-cf (first (c-field-children cf)))

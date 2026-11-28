@@ -211,13 +211,43 @@
     (7 :delta-byte-array) (8 :rle-dictionary) (9 :byte-stream-split)
     (t :plain)))
 
+(defun %write-time-unit-type (w id utc unit)
+  "TimeType / TimestampType at field ID: 1 isAdjustedToUTC, 2 TimeUnit."
+  (tw-field w id +t-struct+)
+  (tw-start-struct w)
+  (tw-bool w 1 utc)
+  (tw-field w 2 +t-struct+)
+  (tw-start-struct w)
+  (tw-field w (ecase unit (:ms 1) (:us 2) (:ns 3)) +t-struct+)
+  (tw-start-struct w)
+  (tw-end-struct w)
+  (tw-end-struct w)
+  (tw-end-struct w))
+
+(defun %logical-type-p (node)
+  "NODE gets a LogicalType (an empty one would be UNDEFINED to readers)."
+  (let ((spec (pq-node-arrow-type node)))
+    (or (and (null (pq-node-children node))
+             (member (type-head spec) '(:time32 :time64 :timestamp :null)))
+        (member (pq-node-converted node)
+                '(:utf8 :map :list :enum :decimal :date :json
+                  :int-8 :int-16 :int-32 :int-64 :uint-8 :uint-16 :uint-32 :uint-64)))))
+
 (defun write-logical-type (w node)
   (let ((cv (pq-node-converted node))
         (spec (pq-node-arrow-type node)))
-    (when cv
+    (when (%logical-type-p node)
       (tw-field w 10 +t-struct+)
       (tw-start-struct w)
-      (case cv
+      (case (and (null (pq-node-children node)) (type-head spec))
+        ((:time32 :time64)
+         ;; a time of day, not an instant (as Arrow C++ writes it)
+         (%write-time-unit-type w 7 nil (first (type-args spec))))
+        (:timestamp
+         (%write-time-unit-type w 8 (and (second (type-args spec)) t) (first (type-args spec))))
+        ;; UNKNOWN: always null (as Arrow C++ writes a null column)
+        (:null (tw-field w 11 +t-struct+) (tw-start-struct w) (tw-end-struct w)))
+      (case (if (member (type-head spec) '(:time32 :time64 :timestamp :null)) nil cv)
         (:utf8 (tw-field w 1 +t-struct+) (tw-start-struct w) (tw-end-struct w))
         (:map (tw-field w 2 +t-struct+) (tw-start-struct w) (tw-end-struct w))
         (:list (tw-field w 3 +t-struct+) (tw-start-struct w) (tw-end-struct w))
@@ -400,8 +430,7 @@
                  (t (tr-skip r fty)))))
            (setf kind :decimal))
           (6 (tr-skip r ty) (setf kind :date))
-          (7 (tr-skip r ty) (setf kind :time))
-          (8 (tr-start-struct r)
+          ((7 8) (tr-start-struct r)
            (loop
              (multiple-value-bind (fid fty) (tr-field r)
                (when (eq fid :stop) (tr-end-struct r) (return))
@@ -416,7 +445,7 @@
                       (tr-skip r uty)))
                   )
                  (t (tr-skip r fty)))))
-           (setf kind :timestamp))
+           (setf kind (if (eql id 7) :time :timestamp)))
           (10 (tr-start-struct r)
            (loop
              (multiple-value-bind (fid fty) (tr-field r)
@@ -430,6 +459,7 @@
                     (tr-skip r fty)))
                  (t (tr-skip r fty)))))
            (setf kind :integer))
+          (11 (tr-skip r ty) (setf kind :unknown))
           (12 (tr-skip r ty) (setf kind :json))
           (14 (tr-skip r ty) (setf kind :uuid))
           (t (tr-skip r ty)))))
@@ -560,15 +590,22 @@
          (prec (or (getf el :precision) (getf lg :precision)))
          (scale (or (getf el :scale) (getf lg :scale) 0)))
     (cond
+      ((eq kind :unknown) :null)
       ((eq kind :decimal) (list :decimal (or prec 38) scale))
       ((eq cv :decimal) (list :decimal (or prec 38) scale))
       ((or (eq kind :string) (eq cv :utf8) (eq cv :enum) (eq cv :json)) :utf8)
       ((eq kind :date) :date32)
       ((eq cv :date) :date32)
+      ((eq kind :time)
+       (let ((unit (or (getf lg :unit) :ms)))
+         (list (if (eq unit :ms) :time32 :time64) unit)))
       ((eq cv :time-millis) '(:time32 :ms))
       ((eq cv :time-micros) '(:time64 :us))
       ((eq kind :timestamp)
-       (list :timestamp (or (getf lg :unit) :us)))
+       ;; isAdjustedToUTC: an instant, as Arrow C++ reads it
+       (if (getf lg :utc)
+           (list :timestamp (or (getf lg :unit) :us) "UTC")
+           (list :timestamp (or (getf lg :unit) :us))))
       ((eq cv :timestamp-millis) '(:timestamp :ms))
       ((eq cv :timestamp-micros) '(:timestamp :us))
       ((eq kind :integer)
@@ -697,6 +734,51 @@
         (continue ()
           :report "Ignore ARROW:schema and use the Parquet SchemaElement tree"
           nil)))))
+
+(defun %temporal-kind (spec)
+  (case (type-head spec)
+    ((:date32 :date64) :date) ((:time32 :time64) :time)
+    (:timestamp :timestamp) (:duration :duration)))
+
+(defun %restore-stored-type (array tree-type stored-type)
+  "ARRAY (decoded as TREE-TYPE) as STORED-TYPE, the ARROW:schema type, when
+   Parquet stores that type as another (seconds as milliseconds, date64 as
+   date32, durations as plain int64, a time zone as UTC); NIL when the two
+   do not correspond."
+  (when (and (eq (type-head stored-type) :decimal) (eq (type-head tree-type) :decimal)
+             (equal (subseq stored-type 0 3) (subseq tree-type 0 3)))
+    ;; decimal32 / 64 / 256 are labels: Parquet keeps precision and scale
+    (return-from %restore-stored-type
+      (let ((*check-decimal-precision* nil))
+        (make-arrow-array stored-type (arrow-array-values array)))))
+  (let ((kind (%temporal-kind stored-type)))
+    (when (and kind
+               (or (eq kind (%temporal-kind tree-type))
+                   (member (type-head tree-type) '(:int32 :int64))))
+      (make-arrow-array stored-type
+                        (map 'vector (lambda (v)
+                                        (if (eq kind (%temporal-kind tree-type))
+                                            (%temporal-convert v tree-type stored-type)
+                                            v))
+                             (arrow-array-values array))))))
+
+(defun %reconcile-stored-schema (stored tree arrays)
+  "(values schema arrays): STORED's fields where the decoded column matches
+   or converts to them, else TREE's."
+  (let ((fields '()) (out '()))
+    (loop for sf in (arrow-schema-fields stored)
+          for tf in (arrow-schema-fields tree)
+          for a in arrays
+          do (let* ((st (arrow-field-type sf)) (tt (arrow-field-type tf))
+                    (restored (cond ((equalp st tt) a)
+                                    ((member (type-head st) '(:list :struct :map :null)) a)
+                                    (t (%restore-stored-type a tt st)))))
+               ;; nested columns keep the stored type as before; a flat column
+               ;; that does not correspond keeps the type its values were decoded as
+               (push (if restored sf tf) fields)
+               (push (or restored a) out)))
+    (values (make-arrow-schema (nreverse fields) :metadata (arrow-schema-metadata stored))
+            (nreverse out))))
 
 (defun %prefer-stored-schema (stored tree)
   (if (and stored
@@ -1183,13 +1265,12 @@
               :message "unsupported page encoding"))))
 
 (defun %decompress-page-body (codec hdr body)
-  "Skip the column codec when the page is stored uncompressed.
-   Dictionary pages are often left uncompressed (comp == uncomp) even when
-   the chunk codec is gzip/snappy/… — feeding those bytes to chipz/etc. fails."
+  "PLAIN bytes of a page body. Every page, dictionary pages too, is
+   compressed with the column codec (equal compressed and uncompressed
+   sizes do not mean stored: Snappy output of incompressible bytes has the
+   same length); data page v2 bodies only when is_compressed."
   (cond
-    ((or (eq codec :uncompressed)
-         (= (getf hdr :comp) (getf hdr :uncomp)))
-     body)
+    ((eq codec :uncompressed) body)
     ((eq (getf hdr :type) :data-v2)
      (if (not (getf hdr :v2-compressed))
          body
@@ -1199,6 +1280,12 @@
                 (tail (parquet-decompress codec (subseq body (+ rl dl))
                                          :max-output (- (getf hdr :uncomp) rl dl))))
            (%concat-octets head tail))))
+    ((= (getf hdr :comp) (getf hdr :uncomp))
+     ;; Equal sizes: Snappy of incompressible bytes, or a writer that left the
+     ;; page uncompressed. Decompress first; only bytes the codec rejects are
+     ;; taken as stored.
+     (handler-case (parquet-decompress codec body :max-output (getf hdr :uncomp))
+       (arrow-decode-error () body)))
     (t (parquet-decompress codec body :max-output (getf hdr :uncomp)))))
 
 (defun decode-column-chunk (octets meta leaf &key footer-key column-keys
@@ -1375,7 +1462,7 @@
         (push (cons "ARROW:schema"
                     (%base64-encode (%arrow-schema-ipc-bytes schema)))
               kv))
-      (write-file-metadata mw root nrows (list rg) "arrow-protocol 0.4.2"
+      (write-file-metadata mw root nrows (list rg) "arrow-protocol 0.4.3"
                            :key-value-metadata kv)
       (let* ((meta (tw-bytes mw))
              (magic (if encrypted +pare+ +par1+))
@@ -1535,13 +1622,16 @@
         (let* ((arrays (unshred-tree root leaf-table))
                (tree (pq-tree-to-arrow-schema root))
                (stored (handler-bind
-                           ((arrow-decode-error
+                           ;; unreadable or unsupported ARROW:schema: use the tree
+                           ((arrow-error
                              (lambda (c)
                                (declare (ignore c))
                                (let ((r (find-restart 'continue)))
                                  (when r (invoke-restart r))))))
                          (%arrow-schema-from-kv (getf md :key-value-metadata))))
                (arrow (%prefer-stored-schema stored tree)))
+          (unless (eq arrow tree)
+            (multiple-value-setq (arrow arrays) (%reconcile-stored-schema arrow tree arrays)))
           (when want
             (let* ((keep (loop for f in (arrow-schema-fields arrow)
                                for a in arrays
