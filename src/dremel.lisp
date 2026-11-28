@@ -15,7 +15,8 @@
   type-length
   precision
   scale
-  arrow-type)
+  arrow-type          ; the Arrow type the column is stored as
+  source-type)        ; the Arrow type of the values written, when it differs
 
 (defun %bump-def (rep max-def)
   (if (eq rep :required) max-def (1+ max-def)))
@@ -32,6 +33,42 @@
     (dolist (ch (pq-node-children node))
       (%annotate-levels ch max-def max-rep (pq-node-path node)))
     node))
+
+(defun %parquet-storage-type (spec)
+  "The Arrow type a column of SPEC is stored as in Parquet, which has no
+   time32 seconds, timestamp seconds or date64 (as Arrow C++ does: times
+   and timestamps in seconds become milliseconds, date64 becomes date32).
+   ARROW:schema keeps SPEC; the reader converts back."
+  (let ((args (type-args spec)))
+    (case (type-head spec)
+      (:time32 (if (eq (first args) :s) '(:time32 :ms) spec))
+      (:timestamp (if (eq (first args) :s) (list* :timestamp :ms (rest args)) spec))
+      (:date64 :date32)
+      (t spec))))
+
+(defun %temporal-convert (value from to)
+  "VALUE of temporal type FROM as a value of TO (same kind, another unit), or
+   VALUE when the two store the same numbers."
+  (if (eq value :null)
+      value
+      (let ((f (%temporal-scale from)) (g (%temporal-scale to)))
+        (if (and f g (/= f g))
+            (let ((x (/ (* value f) g)))
+              (if (integerp x)
+                  x
+                  (error 'arrow-type-error
+                         :message (format nil "~S ~S is not a whole ~S" value from to))))
+            value))))
+
+(defun %temporal-scale (spec)
+  "Nanoseconds per unit of temporal SPEC, or NIL."
+  (let ((unit-ns '((:s . 1000000000) (:ms . 1000000) (:us . 1000) (:ns . 1))))
+    (case (type-head spec)
+      (:date32 86400000000000)
+      (:date64 1000000)
+      ((:time32 :time64 :timestamp :duration)
+       (cdr (assoc (first (type-args spec)) unit-ns)))
+      (t nil))))
 
 (defun %physical-for-arrow (spec)
   (let ((head (type-head spec)))
@@ -116,12 +153,17 @@
         :children (mapcar #'arrow-field-to-pq-node (type-args spec))
         :arrow-type spec))
       (t
-       (let ((node (%make-pq-node
+       (unless (%physical-for-arrow (%parquet-storage-type spec))
+         (error 'arrow-unsupported-type :feature head :message "Parquet encode"))
+       (let* ((source spec)
+              (spec (%parquet-storage-type spec))
+              (node (%make-pq-node
                     :name (arrow-field-name field)
                     :type (%physical-for-arrow spec)
                     :repetition (if (arrow-field-nullable field) :optional :required)
                     :converted (%converted-for-arrow spec)
                     :arrow-type spec
+                    :source-type (unless (equal source spec) source)
                     :type-length (case head
                                    (:decimal
                                     (let ((p (or (decimal-precision spec) 38)))
@@ -239,11 +281,16 @@
                    max-def parent-rep)))))
 
 (defun %leaf-physical-value (value node)
-  "VALUE as its Parquet leaf stores it: a decimal's unscaled integer."
-  (let ((type (pq-node-arrow-type node)))
-    (if (and (consp type) (eq (type-head type) :decimal))
-        (%decimal-wire-unscaled value type (%decimal-flba-width type))
-        value)))
+  "VALUE as its Parquet leaf stores it: a decimal's unscaled integer, a
+   time or timestamp in seconds in milliseconds, a date64 in days."
+  (let ((type (pq-node-arrow-type node))
+        (source (pq-node-source-type node)))
+    (cond ((eq value :null) value)
+          ((and (consp type) (eq (type-head type) :decimal))
+           (%decimal-wire-unscaled value type (%decimal-flba-width type)))
+          (source (let ((x (/ (* value (%temporal-scale source)) (%temporal-scale type))))
+                    (if (integerp x) x (floor x))))
+          (t value))))
 
 (defun unshred-leaf (node values defs reps)
   "Reconstruct an arrow-array for a single flat leaf (no children)."

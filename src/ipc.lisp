@@ -225,6 +225,15 @@
                            (loop for k from 0 below w
                                  do (setf (aref b (+ (* i w) k)) (ldb (byte 8 (* k 8)) u)))))
               (add (%octet-chunk b))))
+           (:float16
+            (let ((b (make-array (* n 2) :element-type '(unsigned-byte 8) :initial-element 0)))
+              (loop for i from 0 below n
+                    for v = (array-ref array i)
+                    unless (eq v :null)
+                      do (let ((h (%single-to-half v)))
+                           (setf (aref b (* 2 i)) (ldb (byte 8 0) h)
+                                 (aref b (1+ (* 2 i))) (ldb (byte 8 8) h))))
+              (add (%octet-chunk b))))
            (:fixed-size-binary
             (let* ((w (or (first (type-args spec)) 16))
                    (b (make-array (* n w) :element-type '(unsigned-byte 8) :initial-element 0)))
@@ -430,7 +439,7 @@
   (case union-id
     (1 :null)
     (2 (let ((w (fb-i32-field buf table 0 32))
-             (signed (fb-bool-field buf table 1 t)))
+             (signed (fb-bool-field buf table 1 nil)))
          (cond ((and signed (= w 8)) :int8)
                ((and signed (= w 16)) :int16)
                ((and signed (= w 32)) :int32)
@@ -439,7 +448,7 @@
                ((and (not signed) (= w 16)) :uint16)
                ((and (not signed) (= w 32)) :uint32)
                (t :uint64))))
-    (3 (case (fb-i16-field buf table 0 1)
+    (3 (case (fb-i16-field buf table 0 0)
          (0 :float16) (1 :float32) (t :float64)))
     (4 :binary)
     (5 :utf8)
@@ -447,12 +456,12 @@
     (7 (normalize-arrow-type
         (list :decimal (fb-i32-field buf table 0 38) (fb-i32-field buf table 1 0)
               (fb-i32-field buf table 2 128))))
-    (8 (if (zerop (fb-i16-field buf table 0 0)) :date32 :date64))
+    (8 (if (zerop (fb-i16-field buf table 0 1)) :date32 :date64))
     (9 (let ((u (fb-i16-field buf table 0 1))
              (w (fb-i32-field buf table 1 32)))
          (list (if (= w 32) :time32 :time64)
                (case u (0 :s) (1 :ms) (2 :us) (t :ns)))))
-    (10 (let ((u (fb-i16-field buf table 0 2))
+    (10 (let ((u (fb-i16-field buf table 0 0))
               (tz (fb-string-field buf table 1)))
           (if tz
               (list :timestamp (case u (0 :s) (1 :ms) (2 :us) (t :ns)) tz)
@@ -463,15 +472,25 @@
     (17 :map)
     (18 (list :duration (case (fb-i16-field buf table 0 1)
                           (0 :s) (1 :ms) (2 :us) (t :ns))))
-    (t :null)))
+    (t (error 'arrow-unsupported-type
+              :feature (case union-id
+                         (11 :interval) (14 :union) (16 :fixed-size-list) (19 :large-binary)
+                         (20 :large-utf8) (21 :large-list) (22 :run-end-encoded)
+                         (23 :binary-view) (24 :utf8-view) (25 :list-view) (26 :large-list-view)
+                         (t union-id))
+              :message "IPC decode"))))
 
 (defun %read-field (buf table)
   (let* ((name (or (fb-string-field buf table 0) ""))
-         (nullable (fb-bool-field buf table 1 t))
+         (nullable (fb-bool-field buf table 1 nil))
          (union-id (fb-u8-field buf table 2 0))
+         (dictionary (fb-indirect buf table 4))
          (ty (fb-indirect buf table 3))
          (spec (%read-type buf ty union-id))
          (kids (fb-offset-vector buf table 5)))
+    (when dictionary
+      (error 'arrow-unsupported-type :feature :dictionary
+                                     :message (format nil "IPC decode: dictionary-encoded field ~S" name)))
     (setf spec
           (case (type-head spec)
             (:list
@@ -586,6 +605,17 @@
                         (decf u (ash 1 (* 8 w))))
                       (setf (aref raw i) (decimal-to-rational u scale))))
            (let ((*check-decimal-precision* nil)) (vals raw))))
+        (:float16
+         (let ((off (%buffer-range buffers buf-i body (* 2 n)))
+               (raw (make-array n)))
+           (incf buf-i)
+           (dotimes (i n)
+             (setf (aref raw i)
+                   (if (valid i)
+                       (%half-to-single (logior (aref body (+ off (* 2 i)))
+                                                (ash (aref body (+ off (* 2 i) 1)) 8)))
+                       :null)))
+           (vals raw)))
         (:fixed-size-binary
          (let* ((bf (nth buf-i buffers))
                 (off (first bf))
