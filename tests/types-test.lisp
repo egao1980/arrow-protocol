@@ -46,6 +46,6 @@
     (ok (= 7 (array-ref (table-column table "n") 0)))))
 
 (deftest decimal-helpers
-  (ok (= 12345 (decimal-unscaled 12345 2)))
+  (ok (= 1234500 (decimal-unscaled 12345 2)))
   (ok (= 1234 (decimal-unscaled 12.34 2)))
   (ok (= 123/100 (decimal-to-rational 123 2))))

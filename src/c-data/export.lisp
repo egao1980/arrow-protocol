@@ -189,7 +189,7 @@
              (let ((w (c-field-arg cf)) (scale (third type)))
                (emit (list vptr (%octets-ptr h (%fixed-octets values w
                                                               (lambda (v o p)
-                                                                (%put-le o p w (round (* (rational v) (expt 10 scale)))))))))))
+                                                                (%put-le o p w (arrow:decimal-unscaled v scale (second type))))))))))
             (:fixed-binary
              (let ((w (c-field-arg cf)))
                (emit (list vptr (%octets-ptr h (%fixed-octets values w

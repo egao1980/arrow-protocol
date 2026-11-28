@@ -47,9 +47,21 @@
       ((:time64)
        (list :time64 (or (first (type-args spec)) :us)))
       ((:decimal)
-       (let ((p (or (first (type-args spec)) 38))
-             (s (or (second (type-args spec)) 0)))
-         (list :decimal p s)))
+       ;; (:decimal precision scale [bit-width]); the bit width (32, 64,
+       ;; 128, 256) is kept only when it is not the default for the
+       ;; precision (128 up to 38 digits, else 256)
+       (let* ((p (or (first (type-args spec)) 38))
+              (s (or (second (type-args spec)) 0))
+              (w (third (type-args spec)))
+              (default (if (<= p 38) 128 256)))
+         (when w
+           (unless (and (member w '(32 64 128 256))
+                        (<= p (ecase w (32 9) (64 18) (128 38) (256 76))))
+             (error 'arrow-type-error
+                    :message (format nil "decimal(~D, ~D) does not fit ~D bits" p s w))))
+         (if (and w (/= w default))
+             (list :decimal p s w)
+             (list :decimal p s))))
       ((:fixed-size-binary)
        (list :fixed-size-binary (or (first (type-args spec)) 16)))
       (t spec))))
@@ -87,17 +99,63 @@
 (defun decimal-scale (spec)
   (second (type-args (normalize-arrow-type spec))))
 
-(defun decimal-unscaled (value scale)
-  "Lisp number → unscaled integer at SCALE."
-  (cond
-    ((integerp value) value)
-    ((rationalp value) (round (* value (expt 10 scale))))
-    ((floatp value) (round (* value (expt 10 scale))))
-    (t (error 'arrow-type-error
-              :message (format nil "not a decimal value: ~S" value)))))
+;;; Decimals. The Lisp value of a decimal(P, S) cell is the decimal's
+;;; value as an exact rational: 12.34 at scale 2 is 617/50, 3.00 is 3.
+;;; The encoded form is the unscaled integer VALUE * 10^S (Arrow: two's
+;;; complement little-endian, 16 octets for P <= 38, else 32; Parquet:
+;;; INT32 / INT64 or big-endian FIXED_LEN_BYTE_ARRAY). A value with digits
+;;; past S, or more than P digits, signals DECIMAL-NOT-REPRESENTABLE —
+;;; nothing is rounded silently. Floats are read with RATIONALIZE (12.34d0
+;;; → 617/50), the shortest rational the float stands for.
+
+(defun decimal-byte-width (spec)
+  "Octets per value of decimal SPEC in Arrow: its bit width / 8; by default
+   16 (decimal128) up to 38 digits, else 32 (decimal256)."
+  (let* ((spec (normalize-arrow-type spec))
+         (p (or (decimal-precision spec) 38))
+         (w (third (type-args spec))))
+    (cond (w (/ w 8))
+          ((<= p 38) 16)
+          ((<= p 76) 32)
+          (t (error 'arrow-unsupported-type
+                    :feature :decimal
+                    :message (format nil "precision ~D > 76" p))))))
+
+(defun decimal-unscaled (value scale &optional precision)
+  "The unscaled integer of decimal VALUE (a real: the decimal's value) at
+   SCALE: VALUE * 10^SCALE. Signals DECIMAL-NOT-REPRESENTABLE when that is
+   not an integer, or, given PRECISION, has more than PRECISION digits."
+  (loop
+    (restart-case
+        (flet ((fail (reason)
+                 (error 'decimal-not-representable
+                        :value value :precision precision :scale scale :reason reason)))
+          (unless (realp value) (fail :not-a-number))
+          (let ((u (* (if (floatp value) (rationalize value) value) (expt 10 scale))))
+            (unless (integerp u) (fail :scale))
+            (when (and precision (>= (abs u) (expt 10 precision))) (fail :precision))
+            (return u)))
+      (use-value (v)
+        :report "Supply another decimal value."
+        :interactive (lambda () (list (eval (read *query-io*))))
+        (setf value v))
+      (round-to-scale ()
+        :report "Round the value half to even at the scale."
+        :test (lambda (c) (or (null c)
+                              (not (typep c 'decimal-not-representable))
+                              (eq (decimal-not-representable-reason c) :scale)))
+        (setf value (/ (round (* (if (floatp value) (rationalize value) value)
+                                 (expt 10 scale)))
+                       (expt 10 scale)))))))
 
 (defun decimal-to-rational (unscaled scale)
+  "The value of the decimal whose unscaled integer is UNSCALED at SCALE."
   (/ unscaled (expt 10 scale)))
+
+(defun decimal-value (value spec)
+  "VALUE as the exact rational a decimal SPEC cell holds (see DECIMAL-UNSCALED)."
+  (let ((scale (or (decimal-scale spec) 0)))
+    (decimal-to-rational (decimal-unscaled value scale (decimal-precision spec)) scale)))
 
 (defstruct (arrow-field (:constructor %make-arrow-field))
   name type (nullable t) metadata)
@@ -141,7 +199,7 @@
                                :date32 :date64 :time32 :time64
                                :timestamp :duration :decimal))
                 (realp value))
-           (if (eq head :decimal) value (round value)))
+           (if (eq head :decimal) (decimal-value value spec) (round value)))
           ((and (eq head :float32) (realp value)) (float value 1.0f0))
           ((and (eq head :float64) (realp value)) (float value 1.0d0))
           ((and (eq head :utf8) (or (stringp value) (symbolp value)))

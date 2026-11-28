@@ -736,7 +736,8 @@
           (let ((p (or (decimal-precision spec) 38)))
             (cond ((<= p 9) 4)
                   ((<= p 18) 8)
-                  (t 16)))
+                  ((<= p 38) 16)
+                  (t 32)))
           (or (first (type-args spec)) 16))))
 
 (defun %decimal-be (unscaled width)
@@ -786,7 +787,7 @@
      (let ((w (%decimal-flba-width spec type-length)))
        (cond
          ((eq (type-head spec) :decimal)
-          (loop for b across (%decimal-be (decimal-unscaled v (or (decimal-scale spec) 0)) w)
+          (loop for b across (%decimal-be (if (eq v :null) 0 v) w)
                 do (vector-push-extend b out)))
          (t
           (let ((o (if (stringp v)
@@ -1374,7 +1375,7 @@
         (push (cons "ARROW:schema"
                     (%base64-encode (%arrow-schema-ipc-bytes schema)))
               kv))
-      (write-file-metadata mw root nrows (list rg) "arrow-protocol 0.2.0"
+      (write-file-metadata mw root nrows (list rg) "arrow-protocol 0.4.0"
                            :key-value-metadata kv)
       (let* ((meta (tw-bytes mw))
              (magic (if encrypted +pare+ +par1+))
