@@ -9,6 +9,12 @@
            #:arrow-unsupported-type
            #:arrow-error-message
            #:arrow-unsupported-type-feature
+           #:decimal-not-representable
+           #:decimal-not-representable-value
+           #:decimal-not-representable-precision
+           #:decimal-not-representable-scale
+           #:decimal-not-representable-reason
+           #:round-to-scale
 
            #:arrow-field
            #:arrow-field-p
@@ -78,6 +84,10 @@
            #:type-fixed-width-p
            #:decimal-unscaled
            #:decimal-to-rational
+           #:decimal-value
+           #:decimal-byte-width
+           #:decimal-precision
+           #:decimal-scale
 
            #:encode
            #:decode

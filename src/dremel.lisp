@@ -125,7 +125,7 @@
                     :type-length (case head
                                    (:decimal
                                     (let ((p (or (decimal-precision spec) 38)))
-                                      (when (> p 18) 16)))
+                                      (when (> p 18) (if (<= p 38) 16 32))))
                                    (:fixed-size-binary (or (first (type-args spec)) 16)))
                     :precision (when (eq head :decimal) (decimal-precision spec))
                     :scale (when (eq head :decimal) (decimal-scale spec)))))
@@ -235,7 +235,15 @@
                                (%row-get value (pq-node-name ch)))))
               (%shred-value child-v ch table max-def parent-rep))))))
       (t
-       (%push-leaf (%ensure-leaf table node) value max-def parent-rep)))))
+       (%push-leaf (%ensure-leaf table node) (%leaf-physical-value value node)
+                   max-def parent-rep)))))
+
+(defun %leaf-physical-value (value node)
+  "VALUE as its Parquet leaf stores it: a decimal's unscaled integer."
+  (let ((type (pq-node-arrow-type node)))
+    (if (and (consp type) (eq (type-head type) :decimal))
+        (decimal-unscaled value (or (decimal-scale type) 0) (decimal-precision type))
+        value)))
 
 (defun unshred-leaf (node values defs reps)
   "Reconstruct an arrow-array for a single flat leaf (no children)."
@@ -244,6 +252,8 @@
          (type (or (pq-node-arrow-type node) :null))
          ;; uint32 / uint64 travel as Parquet INT32 / INT64 (two's complement)
          (unsigned-bits (case (type-head type) (:uint32 32) (:uint64 64)))
+         ;; decimals travel as their unscaled integer
+         (scale (when (eq (type-head type) :decimal) (or (decimal-scale type) 0)))
          (b (make-column-builder type n)))
     (loop for i from 0 below n
           for v = (aref values i)
@@ -251,6 +261,7 @@
           do (column-builder-push
               b (cond ((< d (pq-node-max-def node)) :null)
                       ((and unsigned-bits (integerp v)) (ldb (byte unsigned-bits 0) v))
+                      ((and scale (integerp v)) (decimal-to-rational v scale))
                       (t v))))
     (column-builder-finish b)))
 

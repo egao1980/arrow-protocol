@@ -264,7 +264,10 @@
       (error 'arrow-encode-error
              :message (format nil "column builder full (~D values)" (column-builder-capacity b))))
     (ecase (column-builder-kind b)
-      (:boxed (setf (svref (column-builder-data b) i) value)
+      (:boxed (setf (svref (column-builder-data b) i)
+                    (if (and (eq (type-head spec) :decimal) (not (eq value :null)))
+                        (decimal-value value spec)
+                        value))
        (when (eq value :null) (incf (column-builder-null-count b))))
       (:fixed
        (if (eq value :null)

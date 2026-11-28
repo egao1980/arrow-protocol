@@ -42,7 +42,7 @@
       (:decimal
        (fbb-table b `((0 . (:i32 ,(decimal-precision spec)))
                       (1 . (:i32 ,(decimal-scale spec)))
-                      (2 . (:i32 128)))))
+                      (2 . (:i32 ,(* 8 (decimal-byte-width spec)))))))
       (:date32 (fbb-table b '((0 . (:i16 0)))))
       (:date64 (fbb-table b '((0 . (:i16 1)))))
       (:time32
@@ -215,18 +215,17 @@
            ((:null)
             (add (empty)))
            (:decimal
-            (let ((b (make-array (* n 16) :element-type '(unsigned-byte 8) :initial-element 0))
-                  (scale (or (decimal-scale spec) 0)))
+            ;; two's complement little-endian unscaled integers (Arrow spec)
+            (let* ((w (decimal-byte-width spec))
+                   (b (make-array (* n w) :element-type '(unsigned-byte 8) :initial-element 0))
+                   (scale (or (decimal-scale spec) 0))
+                   (precision (decimal-precision spec)))
               (loop for i from 0 below n
                     for v = (array-ref array i)
                     unless (eq v :null)
-                      do (let ((u (decimal-unscaled v scale)))
-                           (loop for k from 0 below 16
-                                 do (setf (aref b (+ (* i 16) (- 15 k)))
-                                          (ldb (byte 8 (* k 8))
-                                               (if (minusp u)
-                                                   (+ u (ash 1 128))
-                                                   u))))))
+                      do (let ((u (decimal-unscaled v scale precision)))
+                           (loop for k from 0 below w
+                                 do (setf (aref b (+ (* i w) k)) (ldb (byte 8 (* k 8)) u)))))
               (add (%octet-chunk b))))
            (:fixed-size-binary
             (let* ((w (or (first (type-args spec)) 16))
@@ -447,7 +446,9 @@
     (4 :binary)
     (5 :utf8)
     (6 :bool)
-    (7 (list :decimal (fb-i32-field buf table 0 38) (fb-i32-field buf table 1 0)))
+    (7 (normalize-arrow-type
+        (list :decimal (fb-i32-field buf table 0 38) (fb-i32-field buf table 1 0)
+              (fb-i32-field buf table 2 128))))
     (8 (if (zerop (fb-i16-field buf table 0 0)) :date32 :date64))
     (9 (let ((u (fb-i16-field buf table 0 1))
              (w (fb-i32-field buf table 1 32)))
@@ -572,18 +573,20 @@
                     (+ buf-i (if (eq kind :varlen) 2 1))))))
       (case head
         (:decimal
-         (let* ((bf (nth buf-i buffers))
-                (off (first bf))
+         ;; two's complement little-endian unscaled integers
+         (let* ((w (decimal-byte-width spec))
+                (off (%buffer-range buffers buf-i body (* w n)))
+                (scale (or (decimal-scale spec) 0))
                 (raw (make-array n)))
            (incf buf-i)
            (loop for i from 0 below n
                  do (let ((u 0))
-                      (loop for k from 0 below 16
+                      (loop for k from (1- w) downto 0
                             do (setf u (logior (ash u 8)
-                                               (aref body (+ off (* i 16) k)))))
-                      (when (>= u (ash 1 127))
-                        (decf u (ash 1 128)))
-                      (setf (aref raw i) u)))
+                                               (aref body (+ off (* i w) k)))))
+                      (when (logbitp (1- (* 8 w)) u)
+                        (decf u (ash 1 (* 8 w))))
+                      (setf (aref raw i) (decimal-to-rational u scale))))
            (vals raw)))
         (:fixed-size-binary
          (let* ((bf (nth buf-i buffers))
