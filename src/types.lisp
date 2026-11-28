@@ -154,7 +154,9 @@
 
 (defvar *check-decimal-precision* t
   "True: decimal cells built from Lisp values must fit their precision.
-   Decoders bind it to NIL: as in Arrow C++, values read from IPC, C Data
+   Bind it to NIL to build arrays of data that already lives in a decimal
+   column of some store (its declared precision is a label). Decoders bind
+   it to NIL: as in Arrow C++, values read from IPC, C Data
    or Parquet are not checked against the precision, only their storage
    width bounds them (DuckDB exports HUGEINT, up to 39 digits, as
    decimal(38, 0)).")

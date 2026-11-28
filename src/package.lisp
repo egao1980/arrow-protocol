@@ -85,6 +85,7 @@
            #:decimal-unscaled
            #:decimal-to-rational
            #:decimal-value
+           #:*check-decimal-precision*
            #:decimal-byte-width
            #:decimal-precision
            #:decimal-scale
