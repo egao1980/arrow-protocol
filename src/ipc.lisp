@@ -217,13 +217,11 @@
            (:decimal
             ;; two's complement little-endian unscaled integers (Arrow spec)
             (let* ((w (decimal-byte-width spec))
-                   (b (make-array (* n w) :element-type '(unsigned-byte 8) :initial-element 0))
-                   (scale (or (decimal-scale spec) 0))
-                   (precision (decimal-precision spec)))
+                   (b (make-array (* n w) :element-type '(unsigned-byte 8) :initial-element 0)))
               (loop for i from 0 below n
                     for v = (array-ref array i)
                     unless (eq v :null)
-                      do (let ((u (decimal-unscaled v scale precision)))
+                      do (let ((u (%decimal-wire-unscaled v spec w)))
                            (loop for k from 0 below w
                                  do (setf (aref b (+ (* i w) k)) (ldb (byte 8 (* k 8)) u)))))
               (add (%octet-chunk b))))
@@ -587,7 +585,7 @@
                       (when (logbitp (1- (* 8 w)) u)
                         (decf u (ash 1 (* 8 w))))
                       (setf (aref raw i) (decimal-to-rational u scale))))
-           (vals raw)))
+           (let ((*check-decimal-precision* nil)) (vals raw))))
         (:fixed-size-binary
          (let* ((bf (nth buf-i buffers))
                 (off (first bf))

@@ -22,8 +22,9 @@
    (precision :initarg :precision :initform nil :reader decimal-not-representable-precision)
    (scale :initarg :scale :reader decimal-not-representable-scale)
    (reason :initarg :reason :reader decimal-not-representable-reason
-           :documentation ":NOT-A-NUMBER, :SCALE (digits past SCALE) or
-   :PRECISION (more than PRECISION digits)."))
+           :documentation ":NOT-A-NUMBER, :SCALE (digits past SCALE), :PRECISION (more
+   than PRECISION digits) or :WIDTH (encoding: the unscaled integer does
+   not fit the 4, 8, 16 or 32 octets it is stored in)."))
   (:documentation "VALUE does not fit decimal(PRECISION, SCALE) exactly.
    Restarts: USE-VALUE (another value), ROUND-TO-SCALE (round half to even
    at SCALE; only for :SCALE).")
@@ -35,4 +36,5 @@
                      (ecase (decimal-not-representable-reason c)
                        (:not-a-number "not a real number")
                        (:scale "it has digits past the scale")
-                       (:precision "it has more digits than the precision"))))))
+                       (:precision "it has more digits than the precision")
+                       (:width "it does not fit the storage width"))))))

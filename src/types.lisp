@@ -152,10 +152,30 @@
   "The value of the decimal whose unscaled integer is UNSCALED at SCALE."
   (/ unscaled (expt 10 scale)))
 
+(defvar *check-decimal-precision* t
+  "True: decimal cells built from Lisp values must fit their precision.
+   Decoders bind it to NIL: as in Arrow C++, values read from IPC, C Data
+   or Parquet are not checked against the precision, only their storage
+   width bounds them (DuckDB exports HUGEINT, up to 39 digits, as
+   decimal(38, 0)).")
+
 (defun decimal-value (value spec)
   "VALUE as the exact rational a decimal SPEC cell holds (see DECIMAL-UNSCALED)."
   (let ((scale (or (decimal-scale spec) 0)))
-    (decimal-to-rational (decimal-unscaled value scale (decimal-precision spec)) scale)))
+    (decimal-to-rational (decimal-unscaled value scale (and *check-decimal-precision*
+                                                            (decimal-precision spec)))
+                         scale)))
+
+(defun %decimal-wire-unscaled (value spec octets)
+  "The unscaled integer of decimal cell VALUE of SPEC, stored in OCTETS
+   two's complement octets. Encoders check the scale and the storage width,
+   not the precision (cells were checked when built)."
+  (let* ((scale (or (decimal-scale spec) 0))
+         (u (decimal-unscaled value scale)))
+    (if (typep u `(signed-byte ,(* 8 octets)))
+        u
+        (error 'decimal-not-representable :value value :precision (decimal-precision spec)
+                                          :scale scale :reason :width))))
 
 (defstruct (arrow-field (:constructor %make-arrow-field))
   name type (nullable t) metadata)
