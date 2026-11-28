@@ -184,7 +184,7 @@
    values (DuckDB exports HUGEINT, up to 39 digits, as decimal(38, 0))."
   (let* ((big (1- (expt 2 127)))
          (values (list big (- big) :null 0))
-         (array (let ((arrow-protocol::*check-decimal-precision* nil))
+         (array (let ((*check-decimal-precision* nil))
                   (make-arrow-array '(:decimal 38 0) values)))
          (table (make-table (make-arrow-schema '(("d" (:decimal 38 0)))) :columns (list array))))
     (ok (eq :precision (decimal-failure-reason (lambda () (make-arrow-array '(:decimal 38 0) (list big)))))
@@ -195,7 +195,7 @@
     (let ((back (c-round-trip array)))
       (ok (equal values (values-of back)) "C Data")
       (release-arrow back))
-    (let* ((over (let ((arrow-protocol::*check-decimal-precision* nil))
+    (let* ((over (let ((*check-decimal-precision* nil))
                    (make-arrow-array '(:decimal 38 0) (list (expt 2 127)))))
            (over-table (make-table (make-arrow-schema '(("d" (:decimal 38 0)))) :columns (list over))))
       (ok (eq :width (decimal-failure-reason (lambda () (encode-ipc over-table)))) "IPC: past 128 bits")
