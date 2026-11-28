@@ -186,10 +186,10 @@
           (ecase (c-field-layout cf)
             (:null (setf nulls n) (emit '()))
             (:decimal
-             (let ((w (c-field-arg cf)) (scale (third type)))
+             (let ((w (c-field-arg cf)))
                (emit (list vptr (%octets-ptr h (%fixed-octets values w
                                                               (lambda (v o p)
-                                                                (%put-le o p w (arrow:decimal-unscaled v scale (second type))))))))))
+                                                                (%put-le o p w (arrow::%decimal-wire-unscaled v type w)))))))))
             (:fixed-binary
              (let ((w (c-field-arg cf)))
                (emit (list vptr (%octets-ptr h (%fixed-octets values w

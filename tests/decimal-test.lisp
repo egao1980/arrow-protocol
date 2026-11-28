@@ -178,3 +178,26 @@
         (ok (equal (mapcar #'arrow-field-type (arrow-schema-fields (pyarrow-decimal-schema)))
                    (mapcar #'arrow-field-type (arrow-schema-fields (arrow-table-schema back))))
             (format nil "~A types" name))))))
+
+(deftest decimal-wire-values-past-the-precision
+  "Read paths do not check the precision, only the storage width bounds
+   values (DuckDB exports HUGEINT, up to 39 digits, as decimal(38, 0))."
+  (let* ((big (1- (expt 2 127)))
+         (values (list big (- big) :null 0))
+         (array (let ((arrow-protocol::*check-decimal-precision* nil))
+                  (make-arrow-array '(:decimal 38 0) values)))
+         (table (make-table (make-arrow-schema '(("d" (:decimal 38 0)))) :columns (list array))))
+    (ok (eq :precision (decimal-failure-reason (lambda () (make-arrow-array '(:decimal 38 0) (list big)))))
+        "built from Lisp values: checked")
+    (dolist (fmt '(:file :stream))
+      (ok (equal values (column-values (decode-ipc (encode-ipc table :format fmt)))) (format nil "IPC ~S" fmt)))
+    (ok (equal values (column-values (decode (encode table :format :parquet) :format :parquet))) "Parquet")
+    (let ((back (c-round-trip array)))
+      (ok (equal values (values-of back)) "C Data")
+      (release-arrow back))
+    (let* ((over (let ((arrow-protocol::*check-decimal-precision* nil))
+                   (make-arrow-array '(:decimal 38 0) (list (expt 2 127)))))
+           (over-table (make-table (make-arrow-schema '(("d" (:decimal 38 0)))) :columns (list over))))
+      (ok (eq :width (decimal-failure-reason (lambda () (encode-ipc over-table)))) "IPC: past 128 bits")
+      (ok (eq :width (decimal-failure-reason (lambda () (encode over-table :format :parquet)))) "Parquet: past 16 octets")
+      (ok (eq :width (decimal-failure-reason (lambda () (c-round-trip over)))) "C Data: past 128 bits"))))

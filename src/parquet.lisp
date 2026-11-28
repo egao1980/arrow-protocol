@@ -1375,7 +1375,7 @@
         (push (cons "ARROW:schema"
                     (%base64-encode (%arrow-schema-ipc-bytes schema)))
               kv))
-      (write-file-metadata mw root nrows (list rg) "arrow-protocol 0.4.0"
+      (write-file-metadata mw root nrows (list rg) "arrow-protocol 0.4.1"
                            :key-value-metadata kv)
       (let* ((meta (tw-bytes mw))
              (magic (if encrypted +pare+ +par1+))

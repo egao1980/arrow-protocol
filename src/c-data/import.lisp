@@ -172,8 +172,9 @@
              (boxed (lambda (j) (%half-to-single (cffi:mem-aref (ptr 1) :uint16 j)))))
             (:decimal
              (let ((w (c-field-arg cf)) (scale (third type)))
-               (boxed (lambda (j) (arrow:decimal-to-rational
-                                   (%le-integer (cffi:inc-pointer (ptr 1) (* w j)) w) scale)))))
+               (let ((arrow::*check-decimal-precision* nil))
+                 (boxed (lambda (j) (arrow:decimal-to-rational
+                                     (%le-integer (cffi:inc-pointer (ptr 1) (* w j)) w) scale))))))
             (:fixed-binary
              (let ((w (c-field-arg cf)))
                (boxed (lambda (j) (buf:foreign-to-vector (cffi:inc-pointer (ptr 1) (* w j)) w)))))

@@ -242,7 +242,7 @@
   "VALUE as its Parquet leaf stores it: a decimal's unscaled integer."
   (let ((type (pq-node-arrow-type node)))
     (if (and (consp type) (eq (type-head type) :decimal))
-        (decimal-unscaled value (or (decimal-scale type) 0) (decimal-precision type))
+        (%decimal-wire-unscaled value type (%decimal-flba-width type))
         value)))
 
 (defun unshred-leaf (node values defs reps)
@@ -254,7 +254,8 @@
          (unsigned-bits (case (type-head type) (:uint32 32) (:uint64 64)))
          ;; decimals travel as their unscaled integer
          (scale (when (eq (type-head type) :decimal) (or (decimal-scale type) 0)))
-         (b (make-column-builder type n)))
+         (b (make-column-builder type n))
+         (*check-decimal-precision* nil))
     (loop for i from 0 below n
           for v = (aref values i)
           for d = (aref defs i)
