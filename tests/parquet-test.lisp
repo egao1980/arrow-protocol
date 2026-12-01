@@ -68,6 +68,49 @@
                        :format :parquet)))
     (ok (table= table back))))
 
+;;; #18: lists nested in lists, maps and structs. Before 0.4.4 the inner
+;;; arrays were indexed per outer row ("Invalid index 4").
+
+(defun %parquet-roundtrip (name type values)
+  (let* ((table (make-table (make-arrow-schema (list (list name type)))
+                            :columns (list (make-arrow-array type values))))
+         (back (decode (encode table :format :parquet :compression :uncompressed)
+                       :format :parquet)))
+    (values (table= table back) table back)))
+
+(deftest-parametrize parquet-nested-lists-roundtrip
+    ((type values)
+     ;; the issue's column
+     ('(:list (:list :utf8)) '(#(#("a") #()) :null #() #(#("b" "c"))))
+     ;; null inner lists and null elements
+     ('(:list (:list :int32)) '(#(#(1 :null 2) :null #()) #(#() #(3)) :null #(#(4 5 6))))
+     ;; three levels
+     ('(:list (:list (:list :int64))) '(#(#(#(1) #(2 3)) #()) #() #(#(#()) #(#(4))) :null))
+     ;; one row
+     ('(:list (:list :utf8)) '(#(#("x" "y") #("z")))))
+  (ok (%parquet-roundtrip "ll" type values) (format nil "~S ~S" type values)))
+
+(deftest parquet-list-of-struct-with-list
+  (ok (%parquet-roundtrip
+       "items"
+       (list :list (list :struct
+                         (make-arrow-field :name "name" :type :utf8)
+                         (make-arrow-field :name "tags" :type '(:list :utf8))))
+       (list (vector (ht "name" "a" "tags" #("t1" "t2"))
+                     (ht "name" "b" "tags" #())
+                     (ht "name" :null "tags" :null))
+             :null
+             #()
+             (vector (ht "name" "c" "tags" #("t3")))))))
+
+(deftest parquet-list-of-maps-and-map-of-lists
+  (ok (%parquet-roundtrip
+       "lm" '(:list (:map :utf8 :int32))
+       (list (vector (ht "a" 1) (ht)) :null (vector (ht "b" 2 "c" 3)))))
+  (ok (%parquet-roundtrip
+       "ml" '(:map :utf8 (:list :int32))
+       (list (ht "a" #(1 2) "b" #()) (ht) :null (ht "c" #(3))))))
+
 (deftest parquet-column-projection
   (let* ((schema (make-arrow-schema
                   (list (make-arrow-field :name "a" :type :int32)

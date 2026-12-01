@@ -320,19 +320,6 @@
       (unshred-leaf node values defs reps)
       (error 'arrow-decode-error :message "use unshred-tree for groups")))
 
-(defun %group-by-rows (defs reps max-rep)
-  "Split a leaf stream into per-row index ranges. → list of (start . end)"
-  (let ((ranges '())
-        (start 0)
-        (n (length reps)))
-    (loop for i from 0 below n
-          when (and (plusp i) (zerop (aref reps i)))
-            do (push (cons start i) ranges)
-               (setf start i))
-    (when (or (plusp n) (zerop n))
-      (push (cons start n) ranges))
-    (nreverse ranges)))
-
 (defun unshred-tree (root leaf-table)
   "LEAF-TABLE maps path-key → (values defs reps). → list of arrow-arrays
    for each top-level field of ROOT."
@@ -343,129 +330,129 @@
   (or (gethash (%path-key node) table)
       (list #() #() #())))
 
-(defun %concat-child-levels (node table)
-  "For grouping rows of a group, use the first leaf's rep levels."
-  (let ((leaf (first (pq-leaves node))))
-    (%leaf-slot leaf table)))
-
 (defun %unshred-node (node table)
   (if (null (pq-node-children node))
       (destructuring-bind (vals defs reps) (%leaf-slot node table)
         (unshred-leaf node vals defs reps))
-      (case (pq-node-converted node)
-        (:list (%unshred-list node table))
-        (:map (%unshred-map node table))
-        (t (%unshred-struct node table)))))
+      (%assemble-nested node table)))
 
-(defun %row-ranges (reps)
-  (let ((n (length reps))
-        (ranges '())
-        (start 0))
-    (loop for i from 0 below n
-          when (and (plusp i) (zerop (aref reps i)))
-            do (push (cons start i) ranges)
-               (setf start i))
-    (push (cons start n) ranges)
-    (nreverse ranges)))
+;;; Record assembly (Dremel), #18. Each leaf under a nested field keeps a
+;;; cursor into its (values defs reps) stream. A value is read top-down: the
+;;; first leaf's definition level says whether the node is null or an empty
+;;; list / map, and its repetition level says whether the next slot is one
+;;; more element of the list being read (rep >= that list's max-rep) or
+;;; belongs to an outer one. A null or empty node takes exactly one slot from
+;;; every leaf under it. Lists nested in lists, maps or structs come out
+;;; right; before, inner arrays were indexed per outer row.
 
-(defun %unshred-list (node table)
-  (let* ((list-group (first (pq-node-children node)))
-         ;; 3-level compliant: LIST → repeated list → optional element
-         ;; 2-level Spark bag: LIST → repeated element (leaf or struct)
-         (elem (or (first (pq-node-children list-group)) list-group))
-         (elem-arr (%unshred-node elem table))
-         (slot (%concat-child-levels elem table))
-         (defs (second slot))
-         (reps (third slot))
-         (max-def-list (pq-node-max-def node))
-         (max-rep-list (pq-node-max-rep list-group))
-         (ranges (%row-ranges reps))
-         (acc '()))
-    (declare (ignore max-rep-list))
-    (if (zerop (length reps))
-        (make-arrow-array (or (pq-node-arrow-type node) '(:list :null)) #())
-        (progn
-          (dolist (rg ranges)
-            (let ((a (car rg)) (z (cdr rg)))
-              (cond
-                ((>= a z)
-                 (push :null acc))
-                ((< (aref defs a) max-def-list)
-                 (push :null acc))
-                ((= (aref defs a) max-def-list)
-                 (push #() acc))
-                (t
-                 (let ((items (make-array (- z a))))
-                   (loop for i from a below z
-                         for j from 0
-                         do (setf (aref items j)
-                                  (if (< (aref defs i) (pq-node-max-def elem))
-                                      :null
-                                      (array-ref elem-arr i))))
-                   (push items acc))))))
-          (make-arrow-array (or (pq-node-arrow-type node)
-                                (list :list (pq-node-arrow-type elem)))
-                            (nreverse acc))))))
+(defstruct (%leaf-cursor (:constructor %make-leaf-cursor (array defs reps)))
+  array defs reps (pos 0))
 
-(defun %unshred-map (node table)
-  (let* ((kv (first (pq-node-children node)))
-         (key-n (first (pq-node-children kv)))
-         (val-n (second (pq-node-children kv)))
-         (keys (%unshred-node key-n table))
-         (vals (%unshred-node val-n table))
-         (slot (%concat-child-levels key-n table))
-         (defs (second slot))
-         (reps (third slot))
-         (max-def-map (pq-node-max-def node))
-         (ranges (%row-ranges reps))
-         (acc '()))
-    (if (zerop (length reps))
-        (make-arrow-array (or (pq-node-arrow-type node) '(:map :utf8 :null)) #())
-        (progn
-          (dolist (rg ranges)
-            (let ((a (car rg)) (z (cdr rg)))
-              (cond
-                ((>= a z) (push :null acc))
-                ((< (aref defs a) max-def-map) (push :null acc))
-                ((= (aref defs a) max-def-map) (push (make-hash-table :test #'equal) acc))
-                (t
-                 (let ((ht (make-hash-table :test #'equal)))
-                   (loop for i from a below z
-                         unless (< (aref defs i) (pq-node-max-def key-n))
-                           do (setf (gethash (array-ref keys i) ht)
-                                    (array-ref vals i)))
-                   (push ht acc))))))
-          (make-arrow-array (or (pq-node-arrow-type node)
-                                (list :map
-                                      (pq-node-arrow-type key-n)
-                                      (pq-node-arrow-type val-n)))
-                            (nreverse acc))))))
+(defun %assemble-nested (node table)
+  "The arrow-array of the nested field NODE (list, map or struct)."
+  (let ((cursors (make-hash-table :test #'eq))
+        (firsts (make-hash-table :test #'eq)))
+    (dolist (leaf (pq-leaves node))
+      (destructuring-bind (vals defs reps) (%leaf-slot leaf table)
+        (setf (gethash leaf cursors)
+              (%make-leaf-cursor (unshred-leaf leaf vals defs reps) defs reps))))
+    (labels ((first-cursor (n)
+               (gethash (or (gethash n firsts)
+                            (setf (gethash n firsts) (first (pq-leaves n))))
+                        cursors))
+             (peek-def (n)
+               (let ((c (first-cursor n)))
+                 (aref (%leaf-cursor-defs c) (%leaf-cursor-pos c))))
+             (more-p (n max-rep)
+               ;; the next slot of N's first leaf continues the repeated
+               ;; group whose max-rep is MAX-REP
+               (let ((c (first-cursor n)))
+                 (and (< (%leaf-cursor-pos c) (length (%leaf-cursor-reps c)))
+                      (>= (aref (%leaf-cursor-reps c) (%leaf-cursor-pos c)) max-rep))))
+             (skip (n)
+               ;; N is null or empty here: one slot from each leaf under it
+               (dolist (leaf (pq-leaves n))
+                 (incf (%leaf-cursor-pos (gethash leaf cursors)))))
+             (leaf-value (n)
+               (let* ((c (gethash n cursors))
+                      (i (%leaf-cursor-pos c)))
+                 (incf (%leaf-cursor-pos c))
+                 (if (< (aref (%leaf-cursor-defs c) i) (pq-node-max-def n))
+                     :null
+                     (array-ref (%leaf-cursor-array c) i))))
+             (value (n)
+               (cond
+                 ((null (pq-node-children n)) (leaf-value n))
+                 ((and (not (eq (pq-node-repetition n) :required))
+                       (< (peek-def n) (pq-node-max-def n)))
+                  (skip n)
+                  :null)
+                 ((eq (pq-node-converted n) :list) (list-value n))
+                 ((eq (pq-node-converted n) :map) (map-value n))
+                 (t (struct-value n))))
+             (list-value (n)
+               (let* ((group (first (pq-node-children n)))
+                      ;; 3-level: LIST → repeated list → element;
+                      ;; 2-level (Spark): LIST → repeated element
+                      (elem (or (first (pq-node-children group)) group))
+                      (max-rep (pq-node-max-rep group)))
+                 (if (<= (peek-def n) (pq-node-max-def n))
+                     (progn (skip n) #())
+                     (let ((items (make-array 0 :adjustable t :fill-pointer 0)))
+                       (loop do (vector-push-extend (if (eq elem group)
+                                                        (element-of-group group)
+                                                        (value elem))
+                                                    items)
+                             while (more-p n max-rep))
+                       (coerce items 'simple-vector)))))
+             (element-of-group (group)
+               ;; a 2-level list's repeated element itself
+               (if (null (pq-node-children group))
+                   (leaf-value group)
+                   (struct-value group)))
+             (map-value (n)
+               (let* ((kv (first (pq-node-children n)))
+                      (key-n (first (pq-node-children kv)))
+                      (val-n (second (pq-node-children kv)))
+                      (max-rep (pq-node-max-rep kv))
+                      (ht (make-hash-table :test #'equal)))
+                 (if (<= (peek-def n) (pq-node-max-def n))
+                     (skip n)
+                     (loop do (let* ((k (value key-n))
+                                     (v (if val-n (value val-n) :null)))
+                                (setf (gethash k ht) v))
+                           while (more-p n max-rep)))
+                 ht))
+             (struct-value (n)
+               (let ((ht (make-hash-table :test #'equal)))
+                 (dolist (ch (pq-node-children n) ht)
+                   (setf (gethash (pq-node-name ch) ht) (value ch))))))
+      (let* ((first-reps (%leaf-cursor-reps (first-cursor node)))
+             (rows (count 0 first-reps))
+             (values (loop repeat rows collect (value node))))
+        (make-arrow-array (or (pq-node-arrow-type node) (%nested-arrow-type node))
+                          values)))))
 
-(defun %unshred-struct (node table)
-  (let* ((kids (mapcar (lambda (ch) (%unshred-node ch table))
-                       (pq-node-children node)))
-         (n (if kids (arrow-array-length (first kids)) 0))
-         (acc '()))
-    (loop for i from 0 below n
-          do (let ((ht (make-hash-table :test #'equal))
-                   (all-null t))
-               (loop for ch in (pq-node-children node)
-                     for arr in kids
-                     for v = (array-ref arr i)
-                     do (setf (gethash (pq-node-name ch) ht) v)
-                        (unless (eq v :null) (setf all-null nil)))
-               (push (if (and all-null (eq (pq-node-repetition node) :optional))
-                         :null
-                         ht)
-                     acc)))
-    (make-arrow-array (or (pq-node-arrow-type node)
-                          (cons :struct
-                                (mapcar (lambda (ch)
-                                          (make-arrow-field
-                                           :name (pq-node-name ch)
-                                           :type (or (pq-node-arrow-type ch) :null)))
-                                        (pq-node-children node))))
-                      (nreverse acc))))
+(defun %nested-arrow-type (node)
+  "The Arrow type of NODE from the Parquet tree alone (no ARROW:schema)."
+  (if (null (pq-node-children node))
+      (or (pq-node-arrow-type node) :null)
+      (or (pq-node-arrow-type node)
+          (case (pq-node-converted node)
+            (:list (let ((group (first (pq-node-children node))))
+                     (list :list (%nested-arrow-type
+                                  (or (first (pq-node-children group)) group)))))
+            (:map (let ((kv (first (pq-node-children node))))
+                    (list :map
+                          (%nested-arrow-type (first (pq-node-children kv)))
+                          (if (second (pq-node-children kv))
+                              (%nested-arrow-type (second (pq-node-children kv)))
+                              :null))))
+            (t (cons :struct
+                     (mapcar (lambda (ch)
+                               (make-arrow-field :name (pq-node-name ch)
+                                                 :type (%nested-arrow-type ch)))
+                             (pq-node-children node))))))))
 
 (defun pq-schema-elements (root)
   "Depth-first SchemaElement list for Thrift FileMetaData (root first)."
