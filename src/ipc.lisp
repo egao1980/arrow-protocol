@@ -433,21 +433,47 @@
 
 ;;; Decode
 
+(defun %int-spec (width signed)
+  (if signed
+      (case width (8 :int8) (16 :int16) (32 :int32) (t :int64))
+      (case width (8 :uint8) (16 :uint16) (32 :uint32) (t :uint64))))
+
+;;; A field's wire layout, beside its arrow-field: what the body holds when
+;;; that differs from the field type's own layout (large offsets, views,
+;;; fixed-size lists, dictionary indices). NIL means the type's layout.
+
+(defstruct (%wire (:constructor %make-wire (&key layout arg children dict-id index-type)))
+  layout arg children dict-id index-type)
+
+(defun %wire-child (wire i)
+  (and wire (nth i (%wire-children wire))))
+
+(defvar *ipc-dictionary-fields* nil
+  "While a schema is read: alist (id spec . value-wire) of its dictionary-encoded fields.")
+
+(defvar *ipc-dictionaries* nil
+  "Hash table dictionary id → simple-vector of values, for the record batches being read.")
+
+(defvar *ipc-variadic-counts* nil
+  "The record batch's variadicBufferCounts not yet used by a view field.")
+
 (defun %read-type (buf table union-id)
+  "→ (values spec layout arg). LAYOUT is how the body stores SPEC when it
+   is not SPEC's own layout: :LARGE-VARLEN (64-bit offsets), :VIEW (16-octet
+   views + variadic data buffers), :LARGE-LIST, :FIXED-LIST (ARG = size)."
+  (case union-id
+    (16 (return-from %read-type
+          (values :list :fixed-list (if table (fb-i32-field buf table 0 0) 0))))
+    (19 (return-from %read-type (values :binary :large-varlen nil)))
+    (20 (return-from %read-type (values :utf8 :large-varlen nil)))
+    (21 (return-from %read-type (values :list :large-list nil)))
+    (23 (return-from %read-type (values :binary :view nil)))
+    (24 (return-from %read-type (values :utf8 :view nil))))
   (unless table
     (return-from %read-type :null))
   (case union-id
     (1 :null)
-    (2 (let ((w (fb-i32-field buf table 0 32))
-             (signed (fb-bool-field buf table 1 nil)))
-         (cond ((and signed (= w 8)) :int8)
-               ((and signed (= w 16)) :int16)
-               ((and signed (= w 32)) :int32)
-               ((and signed (= w 64)) :int64)
-               ((and (not signed) (= w 8)) :uint8)
-               ((and (not signed) (= w 16)) :uint16)
-               ((and (not signed) (= w 32)) :uint32)
-               (t :uint64))))
+    (2 (%int-spec (fb-i32-field buf table 0 32) (fb-bool-field buf table 1 nil)))
     (3 (case (fb-i16-field buf table 0 0)
          (0 :float16) (1 :float32) (t :float64)))
     (4 :binary)
@@ -474,45 +500,71 @@
                           (0 :s) (1 :ms) (2 :us) (t :ns))))
     (t (error 'arrow-unsupported-type
               :feature (case union-id
-                         (11 :interval) (14 :union) (16 :fixed-size-list) (19 :large-binary)
-                         (20 :large-utf8) (21 :large-list) (22 :run-end-encoded)
-                         (23 :binary-view) (24 :utf8-view) (25 :list-view) (26 :large-list-view)
+                         (11 :interval) (14 :union) (22 :run-end-encoded)
+                         (25 :list-view) (26 :large-list-view)
                          (t union-id))
               :message "IPC decode"))))
 
 (defun %read-field (buf table)
+  "→ (values arrow-field wire). A dictionary-encoded field has its value
+   type; the wire holds the dictionary id and index type."
   (let* ((name (or (fb-string-field buf table 0) ""))
          (nullable (fb-bool-field buf table 1 nil))
          (union-id (fb-u8-field buf table 2 0))
          (dictionary (fb-indirect buf table 4))
          (ty (fb-indirect buf table 3))
-         (spec (%read-type buf ty union-id))
-         (kids (fb-offset-vector buf table 5)))
-    (when dictionary
-      (error 'arrow-unsupported-type :feature :dictionary
-                                     :message (format nil "IPC decode: dictionary-encoded field ~S" name)))
-    (setf spec
-          (case (type-head spec)
-            (:list
-             (list :list (if kids
-                             (arrow-field-type (%read-field buf (first kids)))
-                             :null)))
-            (:struct
-             (cons :struct (mapcar (lambda (k) (%read-field buf k)) kids)))
-            (:map
-             (let* ((entry (when kids (%read-field buf (first kids))))
-                    (inner (and entry (arrow-field-type entry)))
-                    (fields (and (eq (type-head inner) :struct) (type-args inner))))
-               (list :map
-                     (if fields (arrow-field-type (first fields)) :utf8)
-                     (if (second fields) (arrow-field-type (second fields)) :null))))
-            (t spec)))
-    (make-arrow-field :name name :type spec :nullable nullable)))
+         (kids (fb-offset-vector buf table 5))
+         (kid-fields '())
+         (kid-wires '()))
+    (dolist (k kids)
+      (multiple-value-bind (f w) (%read-field buf k)
+        (push f kid-fields)
+        (push w kid-wires)))
+    (setf kid-fields (nreverse kid-fields)
+          kid-wires (nreverse kid-wires))
+    (multiple-value-bind (spec layout arg) (%read-type buf ty union-id)
+      (setf spec
+            (case (type-head spec)
+              (:list
+               (list :list (if kid-fields (arrow-field-type (first kid-fields)) :null)))
+              (:struct
+               (cons :struct kid-fields))
+              (:map
+               (let* ((inner (and kid-fields (arrow-field-type (first kid-fields))))
+                      (fields (and (eq (type-head inner) :struct) (type-args inner))))
+                 (list :map
+                       (if fields (arrow-field-type (first fields)) :utf8)
+                       (if (second fields) (arrow-field-type (second fields)) :null))))
+              (t spec)))
+      (let ((wire (when (or layout dictionary (some #'identity kid-wires))
+                    (%make-wire :layout layout :arg arg :children kid-wires))))
+        (when dictionary
+          (let* ((id (fb-i64-field buf dictionary 0 0))
+                 (it (fb-indirect buf dictionary 1))
+                 (index-type (if it
+                                 (%int-spec (fb-i32-field buf it 0 32) (fb-bool-field buf it 1 nil))
+                                 :int32))
+                 (value-wire (and (or layout (some #'identity kid-wires))
+                                  (%make-wire :layout layout :arg arg :children kid-wires))))
+            (push (list* id spec value-wire) *ipc-dictionary-fields*)
+            (setf (%wire-dict-id wire) id
+                  (%wire-index-type wire) index-type)))
+        (values (make-arrow-field :name name :type spec :nullable nullable)
+                wire)))))
 
 (defun %read-schema (buf table)
-  (make-arrow-schema
-   (mapcar (lambda (tbl) (%read-field buf tbl))
-           (or (fb-offset-vector buf table 1) '()))))
+  "→ (values schema wires dictionary-fields): one wire per field, and the
+   alist (id spec . value-wire) of the dictionary-encoded fields."
+  (let ((*ipc-dictionary-fields* '())
+        (fields '())
+        (wires '()))
+    (dolist (tbl (or (fb-offset-vector buf table 1) '()))
+      (multiple-value-bind (f w) (%read-field buf tbl)
+        (push f fields)
+        (push w wires)))
+    (values (make-arrow-schema (nreverse fields))
+            (nreverse wires)
+            (reverse *ipc-dictionary-fields*))))
 
 (defun %i32-at (buf i)
   (%i32le buf i))
@@ -534,8 +586,21 @@
                                 i len start)))
       (values start len))))
 
-(defun %decode-typed (spec kind n nulls validity buffers body buf-i)
-  "One ARROW-ARRAY of typed storage from the body buffers, by bulk copy."
+(defun %narrow-offsets (wide spec)
+  "64-bit offsets WIDE as a fresh int32 vector; past 2 GiB is refused as
+   the C Data import refuses it."
+  (let ((offsets (%make-element-vector (length wide) :i32)))
+    (dotimes (i (length wide) offsets)
+      (let ((o (aref wide i)))
+        (unless (typep o '(signed-byte 32))
+          (error 'arrow-unsupported-type
+                 :feature (if (eq (type-head spec) :utf8) :large-utf8 :large-binary)
+                 :message "large utf8 / binary over 2 GiB"))
+        (setf (aref offsets i) o)))))
+
+(defun %decode-typed (spec kind n nulls validity buffers body buf-i &optional large)
+  "One ARROW-ARRAY of typed storage from the body buffers, by bulk copy.
+   LARGE: utf8 / binary with 64-bit offsets."
   (ecase kind
     (:fixed
      (let ((et (%type-element spec)))
@@ -549,8 +614,10 @@
                            :validity validity
                            :data (subseq body start (+ start (ceiling n 8))))))
     (:varlen
-     (let* ((ostart (%buffer-range buffers buf-i body (* 4 (1+ n))))
-            (offsets (%octets-to-elements body ostart (1+ n) :i32))
+     (let* ((ostart (%buffer-range buffers buf-i body (* (if large 8 4) (1+ n))))
+            (offsets (if large
+                         (%narrow-offsets (%octets-to-elements body ostart (1+ n) :i64) spec)
+                         (%octets-to-elements body ostart (1+ n) :i32)))
             (a (aref offsets 0))
             (z (aref offsets n))
             (dstart (%buffer-range buffers (1+ buf-i) body z)))
@@ -562,11 +629,76 @@
                            :validity validity :offsets offsets
                            :data (subseq body (+ dstart a) (+ dstart z)))))))
 
-(defun %decode-array (spec nodes buffers body node-i buf-i)
-  (let* ((node (nth node-i nodes))
+(defun %decode-views (spec n buffers body buf-i valid node-i)
+  "Utf8View / BinaryView: buffer BUF-I holds N 16-octet views (length,
+   then ≤ 12 inline octets, or a 4-octet prefix, data buffer index and
+   offset), the next variadicBufferCounts entry many data buffers follow.
+   → (values array node-i next-buf-i)."
+  (when (endp *ipc-variadic-counts*)
+    (error 'arrow-decode-error :message "view field without a variadicBufferCounts entry"))
+  (let* ((nbuf (pop *ipc-variadic-counts*))
+         (vstart (%buffer-range buffers buf-i body (* 16 n)))
+         (data (loop for k from 1 to nbuf
+                     collect (multiple-value-list (%buffer-range buffers (+ buf-i k) body 0))))
+         (utf8 (eq (type-head spec) :utf8))
+         (out (make-array n)))
+    (dotimes (i n)
+      (setf (svref out i)
+            (if (funcall valid i)
+                (let* ((v (+ vstart (* 16 i)))
+                       (len (%i32-at body v)))
+                  (multiple-value-bind (start end)
+                      (if (<= len 12)
+                          (values (+ v 4) (+ v 4 len))
+                          (let* ((bi (%i32-at body (+ v 8)))
+                                 (off (%i32-at body (+ v 12)))
+                                 (range (nth bi data)))
+                            (unless (and range (<= 0 off) (<= (+ off len) (second range)))
+                              (error 'arrow-decode-error
+                                     :message (format nil "view ~D: ~D octets at ~D of data buffer ~D out of range"
+                                                      i len off bi)))
+                            (values (+ (first range) off) (+ (first range) off len))))
+                    (when (minusp len)
+                      (error 'arrow-decode-error :message (format nil "view ~D: negative length" i)))
+                    (if utf8
+                        (babel:octets-to-string body :start start :end end :encoding :utf-8)
+                        (subseq body start end))))
+                :null)))
+    (values (make-arrow-array spec out) node-i (+ buf-i 1 nbuf))))
+
+(defun %decode-dictionary-indices (spec nodes buffers body node-i buf-i wire)
+  "A dictionary-encoded field: its indices (WIRE's index type) looked up in
+   the dictionary WIRE names → (values array of SPEC values, node-i, buf-i)."
+  (multiple-value-bind (indices ni bi)
+      (%decode-array (%wire-index-type wire) nodes buffers body node-i buf-i)
+    (let* ((id (%wire-dict-id wire))
+           (dict (or (and *ipc-dictionaries* (gethash id *ipc-dictionaries*))
+                     (error 'arrow-decode-error
+                            :message (format nil "no DictionaryBatch for dictionary id ~D" id))))
+           (n (arrow-array-length indices))
+           (out (make-array n)))
+      (dotimes (i n)
+        (let ((k (array-ref indices i)))
+          (setf (svref out i)
+                (cond ((eq k :null) :null)
+                      ((< -1 k (length dict)) (svref dict k))
+                      (t (error 'arrow-decode-error
+                                :message (format nil "dictionary ~D index ~D out of range (~D values)"
+                                                 id k (length dict))))))))
+      (values (make-arrow-array spec out) ni bi))))
+
+(defun %decode-array (spec nodes buffers body node-i buf-i &optional wire)
+  "Decode the array of type SPEC at field node NODE-I, buffer BUF-I →
+   (values array last-node-i next-buf-i). WIRE: its wire layout, or NIL."
+  (when (and wire (%wire-dict-id wire))
+    (return-from %decode-array
+      (%decode-dictionary-indices spec nodes buffers body node-i buf-i wire)))
+  (let* ((node (or (nth node-i nodes)
+                   (error 'arrow-decode-error :message (format nil "missing IPC field node ~D" node-i))))
          (n (first node))
          (nulls (second node))
          (head (type-head spec))
+         (layout (and wire (%wire-layout wire)))
          (vis (nth buf-i buffers))
          (validity (when (and vis (plusp (second vis)) (plusp nulls))
                      (subseq body (first vis)
@@ -582,10 +714,14 @@
                         (loop for i from 0 below n
                               collect (if (valid i) (aref raw i) :null)))
                        node-i buf-i)))
+      (when (eq layout :view)
+        (return-from %decode-array
+          (%decode-views spec n buffers body buf-i #'valid node-i)))
       (let ((kind (%storage-kind spec)))
         (unless (eq kind :boxed)
           (return-from %decode-array
-            (values (%decode-typed spec kind n nulls validity buffers body buf-i)
+            (values (%decode-typed spec kind n nulls validity buffers body buf-i
+                                   (eq layout :large-varlen))
                     node-i
                     (+ buf-i (if (eq kind :varlen) 2 1))))))
       (case head
@@ -626,20 +762,28 @@
                  do (setf (aref raw i) (subseq body (+ off (* i w)) (+ off (* (1+ i) w)))))
            (vals raw)))
         (:list
-         (let* ((off-b (nth buf-i buffers)))
-           (incf buf-i)
+         ;; list / large list: validity, offsets (int32 / int64); fixed-size
+         ;; list: validity only, item I is child [I*size, (I+1)*size)
+         (let* ((size (and (eq layout :fixed-list) (%wire-arg wire)))
+                (off-b (unless size
+                         (prog1 (nth buf-i buffers) (incf buf-i)))))
            (multiple-value-bind (child ni bi)
                (%decode-array (or (first (type-args spec)) :null)
-                              nodes buffers body (1+ node-i) buf-i)
+                              nodes buffers body (1+ node-i) buf-i (%wire-child wire 0))
              (let ((raw (make-array n))
                    (cvals (arrow-array-values child)))
-               (loop for i from 0 below n
-                     for a = (%i32-at body (+ (first off-b) (* i 4)))
-                     for z = (%i32-at body (+ (first off-b) (* (1+ i) 4)))
-                     do (setf (aref raw i)
-                              (coerce (loop for j from a below z
-                                            collect (svref cvals j))
-                                      'vector)))
+               (flet ((bound (i)
+                        (cond (size (* i size))
+                              ((eq layout :large-list) (%i64-at body (+ (first off-b) (* i 8))))
+                              (t (%i32-at body (+ (first off-b) (* i 4)))))))
+                 (loop for i from 0 below n
+                       for a = (bound i)
+                       for z = (bound (1+ i))
+                       do (unless (<= 0 a z (length cvals))
+                            (error 'arrow-decode-error
+                                   :message (format nil "bad list offsets ~D..~D for ~D child values"
+                                                    a z (length cvals))))
+                          (setf (aref raw i) (subseq cvals a z))))
                (values (make-arrow-array spec
                                          (loop for i from 0 below n
                                                collect (if (valid i) (aref raw i) :null)))
@@ -653,7 +797,7 @@
                                    (make-arrow-field :name "value" :type vt))))
            (incf buf-i)
            (multiple-value-bind (child ni bi)
-               (%decode-array struct-spec nodes buffers body (1+ node-i) buf-i)
+               (%decode-array struct-spec nodes buffers body (1+ node-i) buf-i (%wire-child wire 0))
              (let ((raw (make-array n))
                    (cvals (arrow-array-values child)))
                (loop for i from 0 below n
@@ -675,11 +819,13 @@
                (ni node-i)
                (bi buf-i)
                (child-arrs '()))
-           (dolist (f fields)
-             (multiple-value-bind (ch n2 b2)
-                 (%decode-array (arrow-field-type f) nodes buffers body (1+ ni) bi)
-               (push ch child-arrs)
-               (setf ni n2 bi b2)))
+           (loop for f in fields
+                 for k from 0
+                 do (multiple-value-bind (ch n2 b2)
+                        (%decode-array (arrow-field-type f) nodes buffers body (1+ ni) bi
+                                       (%wire-child wire k))
+                      (push ch child-arrs)
+                      (setf ni n2 bi b2)))
            (setf child-arrs (nreverse child-arrs))
            (let ((raw (make-array n)))
              (loop for i from 0 below n
@@ -699,38 +845,107 @@
            (values (make-arrow-array spec (make-array n :initial-element :null))
                    node-i buf-i)))))))
 
-(defun %read-record-batch (meta body schema &optional (body-start 0))
-  "Decode the record batch in META whose body starts at BODY-START of BODY."
+(defun %batch-columns (meta rb body body-start specs wires)
+  "Decode the columns SPECS (wire layouts WIRES) of the RecordBatch table RB
+   in META, whose body starts at BODY-START of BODY."
+  (let* ((node-ptrs (fb-struct-vector meta rb 1 16))
+         (buf-ptrs (fb-struct-vector meta rb 2 16))
+         (nodes (mapcar (lambda (p)
+                          (list (%i64le meta p) (%i64le meta (+ p 8))))
+                        (or node-ptrs '())))
+         (buffers (mapcar (lambda (p)
+                            (list (+ body-start (%i64le meta p)) (%i64le meta (+ p 8))))
+                          (or buf-ptrs '())))
+         (*ipc-variadic-counts* (mapcar (lambda (p) (%i64le meta p))
+                                        (fb-struct-vector meta rb 4 8)))
+         (node-i 0)
+         (buf-i 0)
+         (cols '()))
+    (when (fb-indirect meta rb 3)
+      (error 'arrow-unsupported-type :feature :ipc-compression
+                                     :message "IPC decode: compressed record batch body"))
+    (loop for spec in specs
+          for k from 0
+          do (multiple-value-bind (arr ni bi)
+                 (%decode-array spec nodes buffers body node-i buf-i (nth k wires))
+               (push arr cols)
+               (setf node-i (1+ ni) buf-i bi)))
+    (nreverse cols)))
+
+(defun %read-record-batch (meta body schema &optional (body-start 0) wires)
+  "Decode the record batch in META whose body starts at BODY-START of BODY.
+   WIRES: the schema's wire layouts (%READ-SCHEMA); dictionary-encoded
+   fields look their dictionaries up in *IPC-DICTIONARIES*."
   (let* ((root (fb-root meta))
          (hdr-id (fb-u8-field meta root 1 0))
          (hdr (fb-indirect meta root 2)))
     (unless (= hdr-id 3)
       (return-from %read-record-batch nil))
-    (let* ((body (if (typep body 'octets) body (coerce body 'octets)))
-           (node-ptrs (fb-struct-vector meta hdr 1 16))
-           (buf-ptrs (fb-struct-vector meta hdr 2 16))
-           (nodes (mapcar (lambda (p)
-                            (list (%i64le meta p) (%i64le meta (+ p 8))))
-                          (or node-ptrs '())))
-           (buffers (mapcar (lambda (p)
-                              (list (+ body-start (%i64le meta p)) (%i64le meta (+ p 8))))
-                            (or buf-ptrs '())))
-           (node-i 0)
-           (buf-i 0)
-           (cols '()))
-      (dolist (f (arrow-schema-fields schema))
-        (multiple-value-bind (arr ni bi)
-            (%decode-array (arrow-field-type f) nodes buffers body node-i buf-i)
-          (push arr cols)
-          (setf node-i (1+ ni) buf-i bi)))
-      (make-record-batch schema (nreverse cols)))))
+    (let ((body (if (typep body 'octets) body (coerce body 'octets))))
+      (make-record-batch schema
+                         (%batch-columns meta hdr body body-start
+                                         (mapcar #'arrow-field-type (arrow-schema-fields schema))
+                                         wires)))))
+
+;;; Reading a message sequence: the schema, its wire layouts and
+;;; dictionary-encoded fields, and the dictionaries read so far (id →
+;;; simple-vector of values). DictionaryBatch messages come before the
+;;; record batches that use them (stream order; an IPC file writes its
+;;; dictionaries first, and its footer blocks list the same messages).
+
+(defstruct (%ipc-reader (:constructor %make-ipc-reader ()))
+  schema wires dictionary-fields (dictionaries (make-hash-table)))
+
+(defun %read-dictionary-batch (reader meta hdr body body-start)
+  "Store (or, isDelta, extend) the dictionary of the DictionaryBatch HDR."
+  (let* ((id (fb-i64-field meta hdr 0 0))
+         (rb (or (fb-indirect meta hdr 1)
+                 (error 'arrow-decode-error :message "DictionaryBatch without data")))
+         (delta (fb-bool-field meta hdr 2 nil))
+         (entry (or (assoc id (%ipc-reader-dictionary-fields reader))
+                    (error 'arrow-decode-error
+                           :message (format nil "DictionaryBatch id ~D matches no schema field" id))))
+         (*ipc-dictionaries* (%ipc-reader-dictionaries reader))
+         (column (first (%batch-columns meta rb body body-start
+                                        (list (second entry)) (list (cddr entry)))))
+         (vals (arrow-array-values column))
+         (table (%ipc-reader-dictionaries reader))
+         (old (gethash id table)))
+    (setf (gethash id table)
+          (if (and delta old)
+              (concatenate 'simple-vector old vals)
+              (copy-seq vals)))))
+
+(defun %ipc-read-message (reader meta body body-start)
+  "Apply one IPC message to READER: a Schema sets it, a DictionaryBatch
+   updates its dictionaries; a RecordBatch → the decoded batch."
+  (let* ((root (fb-root meta))
+         (hdr-id (fb-u8-field meta root 1 0))
+         (hdr (fb-indirect meta root 2))
+         (body (if (typep body 'octets) body (coerce body 'octets))))
+    (case hdr-id
+      (1 (multiple-value-bind (schema wires dictionary-fields) (%read-schema meta hdr)
+           (setf (%ipc-reader-schema reader) schema
+                 (%ipc-reader-wires reader) wires
+                 (%ipc-reader-dictionary-fields reader) dictionary-fields)
+           (clrhash (%ipc-reader-dictionaries reader))
+           nil))
+      (2 (unless (%ipc-reader-schema reader)
+           (error 'arrow-decode-error :message "IPC DictionaryBatch before the schema"))
+       (%read-dictionary-batch reader meta hdr body body-start)
+       nil)
+      (3 (when (%ipc-reader-schema reader)
+           (let ((*ipc-dictionaries* (%ipc-reader-dictionaries reader)))
+             (%read-record-batch meta body (%ipc-reader-schema reader) body-start
+                                 (%ipc-reader-wires reader)))))
+      (t nil))))
 
 (defun %parse-messages (octets &key (start 0) (end (length octets)))
   "Encapsulated messages of OCTETS[START, END) → (values schema batches).
    Bodies are read in place: no per-message copy."
   (let ((octets (if (typep octets 'octets) octets (coerce octets 'octets)))
         (pos start)
-        (schema nil)
+        (reader (%make-ipc-reader))
         (batches '()))
     (loop while (<= (+ pos 8) end)
           do (let ((cont (%u32le octets pos))
@@ -744,18 +959,14 @@
                   (when (> (+ pos 8 mlen) end)
                     (error 'arrow-decode-error :message "truncated IPC message metadata"))
                   (let* ((meta (subseq octets (+ pos 8) (+ pos 8 mlen)))
-                         (root (fb-root meta))
-                         (hdr-id (fb-u8-field meta root 1 0))
-                         (body-len (fb-i64-field meta root 3 0))
+                         (body-len (fb-i64-field meta (fb-root meta) 3 0))
                          (body-off (+ pos 8 (%pad8 mlen))))
                     (when (> (+ body-off body-len) end)
                       (error 'arrow-decode-error :message "truncated IPC message body"))
-                    (case hdr-id
-                      (1 (setf schema (%read-schema meta (fb-indirect meta root 2))))
-                      (3 (when schema
-                           (push (%read-record-batch meta octets schema body-off) batches))))
+                    (let ((batch (%ipc-read-message reader meta octets body-off)))
+                      (when batch (push batch batches)))
                     (setf pos (+ body-off (%pad8 body-len))))))))
-    (values schema (nreverse batches))))
+    (values (%ipc-reader-schema reader) (nreverse batches))))
 
 (defun decode-ipc (octets)
   (when (< (length octets) 6)

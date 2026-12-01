@@ -1,5 +1,5 @@
 (defsystem "arrow-protocol"
-  :version "0.4.4"
+  :version "0.5.0"
   :description "CLOS Apache Arrow / Parquet for cl-stack; implements serdes-protocol :arrow / :parquet"
   :author "egao1980"
   :license "MIT"
@@ -56,7 +56,8 @@
                (:file "typed-test")
                (:file "c-data-test")
                (:file "decimal-test")
-               (:file "xcheck-test"))
+               (:file "xcheck-test")
+               (:file "ipc-types-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))

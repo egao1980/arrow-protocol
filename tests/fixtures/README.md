@@ -11,3 +11,12 @@ come from arrow-protocol. Decimal cells are the decimal's value: 123.45 is
 `defaults.arrow`, `large-string.arrow`, `snappy-dict.parquet`, `temporal.parquet`, `nested-lists.parquet`:
 pyarrow 26.0.1, `uv run --with pyarrow==26.0.1 python -I gen-xcheck.py <dir>`
 (regressions found by the pyarrow cross-check; see `xcheck-test.lisp`).
+
+`large-view.arrow` (large_string, large_binary, large_list, fixed_size_list,
+string_view and binary_view columns: inline and out-of-line views, nulls),
+`dictionary.arrow` / `dictionary.arrows` (dictionary<int8 / int32, string>,
+IPC file and stream) and `dictionary-delta.arrows` (a stream whose second
+batch follows a delta DictionaryBatch): pyarrow 26.0.1, same `gen-xcheck.py`
+(#19; `ipc-types-test.lisp` spells the expected values out). The generator
+rewrites every file it makes: run it into a scratch directory and copy only
+the new files, so the frozen ones stay as they are.

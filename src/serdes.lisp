@@ -6,6 +6,8 @@
 
 (defclass arrow-binary-input-stream (serdes-protocol:serdes-binary-input-stream)
   ((%schema :initform nil :accessor %stream-schema)
+   (%reader :initform nil :accessor %stream-reader
+            :documentation "The %IPC-READER: schema, wire layouts, dictionaries read so far.")
    (%pending :initform nil :accessor %stream-pending)))
 
 (defclass arrow-binary-output-stream (serdes-protocol:serdes-binary-output-stream)
@@ -110,7 +112,9 @@
     (setf (%stream-closed-p stream) t)))
 
 (defmethod serdes-protocol:stream-decode-value ((stream arrow-binary-input-stream) &key)
-  (let ((in (serdes-protocol:underlying-stream stream)))
+  (let ((in (serdes-protocol:underlying-stream stream))
+        (reader (or (%stream-reader stream)
+                    (setf (%stream-reader stream) (%make-ipc-reader)))))
     (loop
       (let ((hdr (make-array 8 :element-type '(unsigned-byte 8))))
         (let ((n (read-sequence hdr in)))
@@ -133,18 +137,14 @@
                 (let ((body-pad (let ((m (mod body-len 8))) (if (zerop m) 0 (- 8 m)))))
                   (when (plusp body-pad)
                     (read-sequence (make-array body-pad :element-type '(unsigned-byte 8)) in)))
-                (let* ((root (fb-root meta))
-                       (hdr-id (fb-u8-field meta root 1 0)))
-                  (case hdr-id
-                    (1 (setf (%stream-schema stream)
-                             (%read-schema meta (fb-indirect meta root 2))))
-                    (3 (let ((schema (%stream-schema stream)))
-                         (unless schema
-                           (error 'arrow-decode-error :message "IPC stream batch before schema"))
-                         (return-from serdes-protocol:stream-decode-value
-                           (make-table schema
-                                       :batches (list (%read-record-batch meta body schema))))))
-                    (t nil)))))))))))
+                (when (and (= (fb-u8-field meta (fb-root meta) 1 0) 3)
+                           (null (%ipc-reader-schema reader)))
+                  (error 'arrow-decode-error :message "IPC stream batch before schema"))
+                (let ((batch (%ipc-read-message reader meta body 0)))
+                  (setf (%stream-schema stream) (%ipc-reader-schema reader))
+                  (when batch
+                    (return-from serdes-protocol:stream-decode-value
+                      (make-table (%ipc-reader-schema reader) :batches (list batch)))))))))))))
 
 (defmethod serdes-protocol:stream-encode-value ((stream parquet-binary-output-stream) value &key)
   (declare (ignore value))
