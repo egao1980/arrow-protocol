@@ -20,10 +20,11 @@
     (ok (equal '(t t t nil) (mapcar #'arrow-field-nullable (arrow-schema-fields (arrow-table-schema tb))))
         "Field.nullable false is omitted")))
 
-(deftest pyarrow-ipc-unsupported-type-signals
-  (ok (signals (decode (read-octets-file (fixture-path "large-string.arrow")) :format :arrow)
-               'arrow-unsupported-type)
-      "large_string is refused, not decoded as null"))
+(deftest pyarrow-ipc-large-string-decodes
+  (ok (equal '("a" "b")
+             (cells-of (decode (read-octets-file (fixture-path "large-string.arrow")) :format :arrow)
+                       "ls"))
+      "large_string decodes (#19), not refused and not null"))
 
 (deftest pyarrow-parquet-snappy-equal-size-page
   (if (not (arrow-protocol::parquet-codec-available-p :snappy))

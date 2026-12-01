@@ -43,3 +43,35 @@ pq.write_table(pa.table({
                     [{"n": "y", "t": []}]],
                    pa.list_(pa.struct([("n", pa.string()), ("t", pa.list_(pa.int32()))])))}),
     f"{out}/nested-lists.parquet", compression="none")
+
+# IPC decode of large / view / fixed-size list / dictionary layouts (#19).
+lv = pa.table({
+    "ls": pa.array(["a", None, "héllo"], pa.large_string()),
+    "lb": pa.array([b"\x00\x01", b"", None], pa.large_binary()),
+    "ll": pa.array([[1, 2], None, []], pa.large_list(pa.int32())),
+    "fl": pa.array([[1, 2], None, [3, None]], pa.list_(pa.int16(), 2)),
+    "sv": pa.array(["short", None, "a string longer than twelve octets"], pa.string_view()),
+    "bv": pa.array([b"\x01\x02\x03", b"binary view payload > 12", None], pa.binary_view())})
+with ipc.new_file(f"{out}/large-view.arrow", lv.schema) as w:
+    w.write_table(lv)
+
+dt = pa.table({
+    "d8": pa.DictionaryArray.from_arrays(pa.array([0, 1, None, 0], pa.int8()),
+                                         pa.array(["x", "y"])),
+    "d32": pa.DictionaryArray.from_arrays(pa.array([2, 0, 1, 2], pa.int32()),
+                                          pa.array(["p", None, "r"]))})
+with ipc.new_file(f"{out}/dictionary.arrow", dt.schema) as w:
+    w.write_table(dt)
+with ipc.new_stream(f"{out}/dictionary.arrows", dt.schema) as w:
+    w.write_table(dt)
+
+# Stream with a delta DictionaryBatch: the second batch adds "c" to ["a", "b"].
+dty = pa.dictionary(pa.int32(), pa.string())
+b1 = pa.record_batch([pa.DictionaryArray.from_arrays(pa.array([0, 1], pa.int32()),
+                                                     pa.array(["a", "b"]))], names=["d"])
+b2 = pa.record_batch([pa.DictionaryArray.from_arrays(pa.array([2, 0, None], pa.int32()),
+                                                     pa.array(["a", "b", "c"]))], names=["d"])
+with ipc.new_stream(f"{out}/dictionary-delta.arrows", b1.schema,
+                    options=ipc.IpcWriteOptions(emit_dictionary_deltas=True)) as w:
+    w.write_batch(b1)
+    w.write_batch(b2)
