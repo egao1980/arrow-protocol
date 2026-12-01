@@ -107,3 +107,14 @@
                        :format :parquet)))
     (ok (equal '(:null) (field-types bare)) "UNKNOWN logical type reads as null")
     (ok (equal '(:null :null) (cells-of bare "n")))))
+
+(deftest pyarrow-parquet-nested-lists
+  "#18: pyarrow's list<list<utf8>> and list<struct<n, t: list<int32>>>."
+  (let ((tb (decode (read-octets-file (fixture-path "nested-lists.parquet")) :format :parquet)))
+    (ok (equalp (list #(#("a") #()) :null #() #(#("b" "c")))
+                (cells-of tb "ll")))
+    (ok (equalp (list (vector (ht "n" "x" "t" #(1 2)) (ht "n" :null "t" :null))
+                      :null
+                      #()
+                      (vector (ht "n" "y" "t" #())))
+                (cells-of tb "ls")))))

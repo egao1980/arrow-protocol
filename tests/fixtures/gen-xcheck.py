@@ -34,3 +34,12 @@ pq.write_table(pa.table({"t32s": pa.array([59, None], pa.time32("s")),
                          "dur": pa.array([5, None], pa.duration("us")),
                          "ts_tz": pa.array([7, None], pa.timestamp("us", "Europe/Paris"))}),
                f"{out}/temporal.parquet", compression="none")
+
+# Lists nested in lists and in structs (#18): the reader indexed inner lists
+# per outer row.
+pq.write_table(pa.table({
+    "ll": pa.array([[["a"], []], None, [], [["b", "c"]]], pa.list_(pa.list_(pa.string()))),
+    "ls": pa.array([[{"n": "x", "t": [1, 2]}, {"n": None, "t": None}], None, [],
+                    [{"n": "y", "t": []}]],
+                   pa.list_(pa.struct([("n", pa.string()), ("t", pa.list_(pa.int32()))])))}),
+    f"{out}/nested-lists.parquet", compression="none")
