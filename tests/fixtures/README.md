@@ -20,3 +20,10 @@ batch follows a delta DictionaryBatch): pyarrow 26.0.1, same `gen-xcheck.py`
 (#19; `ipc-types-test.lisp` spells the expected values out). The generator
 rewrites every file it makes: run it into a scratch directory and copy only
 the new files, so the frozen ones stay as they are.
+
+`null-column.arrow` / `null-column.arrows` (columns int32, null, utf8, null:
+a Null column has only a FieldNode, no buffers) and `null-column.parquet`
+(int32, null, utf8; the null column is an all-null INT32 with the UNKNOWN
+logical type): pyarrow 26.0.1, same `gen-xcheck.py` (#25;
+`null-column-test.lisp` spells the expected values out). Pass files that
+arrow-protocol wrote as extra arguments to print pyarrow's view of them.

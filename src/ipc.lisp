@@ -188,7 +188,10 @@
          (nulls (arrow-array-null-count array))
          (spec (arrow-array-type array))
          (head (type-head spec)))
-    (push (list n nulls) nodes)
+    (push (list n (if (eq head :null) n nulls)) nodes)
+    ;; Null: a field node and no buffers (#25)
+    (when (eq head :null)
+      (return-from %append-buffers (values nodes buffers body-chunks)))
     (flet ((add (chunk)
              (let ((off (if body-chunks
                             (destructuring-bind (o l) (first buffers)
@@ -212,8 +215,6 @@
            (add (%octet-chunk (arrow-array-data array) (%slot-ref offsets n)))))
         (t
          (case head
-           ((:null)
-            (add (empty)))
            (:decimal
             ;; two's complement little-endian unscaled integers (Arrow spec)
             (let* ((w (decimal-byte-width spec))
@@ -703,6 +704,11 @@
          (validity (when (and vis (plusp (second vis)) (plusp nulls))
                      (subseq body (first vis)
                              (+ (first vis) (min (second vis) (ceiling n 8)))))))
+    ;; Null has no buffers in IPC, only its field node (#25)
+    (when (eq head :null)
+      (return-from %decode-array
+        (values (make-arrow-array spec (make-array n :initial-element :null))
+                node-i buf-i)))
     (incf buf-i)
     (labels ((valid (i)
                (or (null validity)

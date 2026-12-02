@@ -75,3 +75,26 @@ with ipc.new_stream(f"{out}/dictionary-delta.arrows", b1.schema,
                     options=ipc.IpcWriteOptions(emit_dictionary_deltas=True)) as w:
     w.write_batch(b1)
     w.write_batch(b2)
+
+# A Null column has no buffers in IPC, only a FieldNode (#25); in Parquet it
+# is an all-null INT32 column with the UNKNOWN logical type.
+nt = pa.table({"i": pa.array([1, None, 3], pa.int32()), "n": pa.nulls(3),
+               "s": pa.array(["a", None, "ccc"]), "z": pa.nulls(3)})
+with ipc.new_file(f"{out}/null-column.arrow", nt.schema) as w:
+    w.write_table(nt)
+with ipc.new_stream(f"{out}/null-column.arrows", nt.schema) as w:
+    w.write_table(nt)
+pq.write_table(pa.table({"i": pa.array([1, None, 3], pa.int32()), "n": pa.nulls(3),
+                         "s": pa.array(["a", None, "ccc"])}),
+               f"{out}/null-column.parquet", compression="none")
+
+# Optional: files arrow-protocol wrote for the same tables; print pyarrow's view
+# (null-column-test.lisp spells it out).
+for p in sys.argv[2:]:
+    if p.endswith(".parquet"):
+        r = pq.read_table(p)
+    elif p.endswith(".arrows"):
+        r = ipc.open_stream(p).read_all()
+    else:
+        r = ipc.open_file(p).read_all()
+    print(p, r.schema, r.to_pydict())
