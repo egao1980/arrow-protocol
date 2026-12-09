@@ -1,7 +1,7 @@
 (defsystem "arrow-protocol"
   :version "0.5.1"
   :description "CLOS Apache Arrow / Parquet for cl-stack; implements serdes-protocol :arrow / :parquet"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ("babel" "cffi" "serdes-protocol" "encoding-protocol"
                (:version "compression-protocol" "0.3.0")
