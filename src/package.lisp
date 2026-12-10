@@ -54,6 +54,7 @@
            #:release-arrow
            #:arrow-released-p
            #:with-arrow-storage
+           #:arrow-storage
 
            #:column-builder
            #:make-column-builder

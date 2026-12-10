@@ -40,34 +40,49 @@
   (loop for b in (arrow-table-batches table)
         sum (arrow-record-batch-length b)))
 
-(defun combine-batches (table)
-  "Flatten TABLE into one record batch."
+(defun combine-batches (table &key (storage :lisp))
+  "Flatten TABLE into one record batch.
+   STORAGE :LISP (default): Lisp vectors; a one-batch table is returned as
+   it is. :FOREIGN (64-byte aligned) or :STATIC (static vectors): every
+   fixed-width, bool, utf8 and binary column is a fresh buffer-protocol
+   buffer, filled with one memcpy per batch from the source buffers; boxed
+   columns (nested, decimal, ...) stay Lisp values. The result owns those
+   buffers, even for one batch: free them with RELEASE-ARROW (or
+   WITH-ARROW-STORAGE); TABLE is unaffected."
+  (check-type storage arrow-storage)
   (let* ((schema (arrow-table-schema table))
          (batches (arrow-table-batches table)))
-    (when (null batches)
-      (return-from combine-batches
-        (make-record-batch
-         schema
-         (mapcar (lambda (f)
-                   (make-arrow-array (arrow-field-type f) #()))
-                 (arrow-schema-fields schema)))))
-    (when (null (rest batches))
+    (when (and (eq storage :lisp) batches (null (rest batches)))
       (return-from combine-batches (first batches)))
-    (make-record-batch
-     schema
-     (loop for f in (arrow-schema-fields schema)
-           for i from 0
-           collect (%concat-arrays (arrow-field-type f)
-                                   (mapcar (lambda (b) (nth i (arrow-record-batch-columns b)))
-                                           batches))))))
+    (let ((columns '()) (done nil))
+      (unwind-protect
+           (progn
+             (loop for f in (arrow-schema-fields schema)
+                   for i from 0
+                   do (push (%concat-arrays (arrow-field-type f)
+                                            (mapcar (lambda (b) (nth i (arrow-record-batch-columns b)))
+                                                    batches)
+                                            storage)
+                            columns))
+             (prog1 (make-record-batch schema (reverse columns))
+               (setf done t)))
+        (unless done (mapc #'release-arrow columns))))))
 
-(defun table-column (table name)
-  (let* ((batch (combine-batches table))
-         (idx (position (string name) (arrow-schema-fields (arrow-table-schema table))
-                        :key #'arrow-field-name :test #'string=)))
+(defun table-column (table name &key (storage :lisp))
+  "The column NAME of TABLE as one array, STORAGE as in COMBINE-BATCHES
+   (only this column is copied). A :FOREIGN / :STATIC result owns its
+   buffers: free them with RELEASE-ARROW."
+  (check-type storage arrow-storage)
+  (let* ((fields (arrow-schema-fields (arrow-table-schema table)))
+         (idx (position (string name) fields :key #'arrow-field-name :test #'string=))
+         (batches (arrow-table-batches table)))
     (unless idx
       (error 'arrow-schema-error :message (format nil "no column ~S" name)))
-    (nth idx (arrow-record-batch-columns batch))))
+    (if (and (eq storage :lisp) batches (null (rest batches)))
+        (nth idx (arrow-record-batch-columns (first batches)))
+        (%concat-arrays (arrow-field-type (nth idx fields))
+                        (mapcar (lambda (b) (nth idx (arrow-record-batch-columns b))) batches)
+                        storage))))
 
 (defun %key-string (key)
   (etypecase key
