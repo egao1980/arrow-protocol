@@ -13,6 +13,10 @@
 
 (deftype octets () '(simple-array (unsigned-byte 8) (*)))
 
+(deftype arrow-storage ()
+  "Where copied array buffers live: Lisp vectors, static vectors or foreign memory."
+  '(member :lisp :static :foreign))
+
 (defun %little-endian-host-p ()
   (cffi:with-foreign-object (p :uint16)
     (setf (cffi:mem-ref p :uint16) 1)
