@@ -10,11 +10,14 @@
 
 (defun %new-buffer (storage element-type count)
   "A fresh COUNT-element buffer: :FOREIGN 64-byte aligned and uninitialized,
-   :STATIC a static vector."
+   :STATIC a static vector, 64-byte aligned where the Lisp supports it."
   (ecase storage
     (:foreign (stack-buffer:make-buffer count :element-type element-type :kind :foreign
                                               :alignment 64 :initialize nil))
-    (:static (stack-buffer:make-buffer count :element-type element-type :kind :static))))
+    (:static (if (stack-buffer:static-alignment-supported-p 64)
+                 (stack-buffer:make-buffer count :element-type element-type :kind :static
+                                                 :alignment 64)
+                 (stack-buffer:make-buffer count :element-type element-type :kind :static)))))
 
 (defun %foreign-into-vector (vector start pointer count element-type)
   "Read COUNT ELEMENT-TYPE elements at POINTER into VECTOR from START."

@@ -149,3 +149,30 @@
                  'arrow-type-error))
     (release-arrow s)
     (ok (arrow-released-p s))))
+
+(defun buffers-aligned-64-p (array)
+  "Every buffer of ARRAY starts on a 64-byte boundary."
+  (loop for x in (list (arrow-array-data array) (arrow-array-validity array)
+                       (arrow-array-offsets array))
+        always (or (null x)
+                   (zerop (mod (cffi:pointer-address (stack-buffer:buffer-pointer x)) 64)))))
+
+(deftest static-storage-aligned-64
+  ;; arrow-protocol#29
+  (if (not (stack-buffer:static-alignment-supported-p 64))
+      (skip "static 64-byte alignment not supported on this Lisp")
+      (progn
+        (let ((batch (combine-batches (combine-table) :storage :static)))
+          (loop for f in (arrow-schema-fields *combine-schema*)
+                for col in (arrow-record-batch-columns batch)
+                unless (eq (arrow-array-kind col) :boxed)
+                  do (ok (buffers-aligned-64-p col)
+                         (format nil "combine-batches :static ~A 64-byte aligned"
+                                 (arrow-field-name f))))
+          (release-arrow batch))
+        (dolist (spec '((:utf8 ("a" :null "ccc")) (:float64 (1d0 :null 3d0)) (:bool (t nil :null))))
+          (let ((s (copy-arrow-array (sample-array (first spec) (second spec)) :storage :static)))
+            (ok (equal '(:static) (storage-of s)))
+            (ok (buffers-aligned-64-p s)
+                (format nil "copy-arrow-array :static ~S 64-byte aligned" (first spec)))
+            (release-arrow s))))))
