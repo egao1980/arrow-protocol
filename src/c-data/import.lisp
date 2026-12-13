@@ -150,7 +150,7 @@
                                         (cffi:inc-pointer (ptr (+ 2 (cffi:mem-ref v :int32 8)))
                                                           (cffi:mem-ref v :int32 12)))))
                           (if utf8
-                              (cffi:foreign-string-to-lisp src :count len :encoding :utf-8)
+                              (arrow::%foreign-utf8-string src len)
                               (buf:foreign-to-vector src len)))))))
             (:null (arrow:make-arrow-array type (make-array n :initial-element :null)))
             (:float16

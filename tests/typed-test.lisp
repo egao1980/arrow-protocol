@@ -74,16 +74,48 @@
     (ok (eq data (arrow-array-data a)))
     (ok (= 1 (arrow-array-null-count a)))
     (ok (equalp #(1d0 :null 3d0) (arrow-array-values a))))
-  (let* ((octets (babel:string-to-octets "xxabcde" :encoding :utf-8))
+  (let* ((octets (encoding-protocol:encode "xxabcde" :encoding :utf-8))
          (offsets (make-array 3 :element-type '(signed-byte 32) :initial-contents '(2 5 7)))
          (a (make-typed-arrow-array :utf8 octets :offsets offsets)))
     (ok (= 2 (arrow-array-length a)))
     (ok (equalp #("abc" "de") (arrow-array-values a))))
-  (ok (signals (make-typed-arrow-array :int64 (vector 1 2)) 'arrow-type-error)
-      "a simple-vector is not int64 storage where the Lisp specializes it")
+  (if (eq t (upgraded-array-element-type '(signed-byte 64)))
+      ;; ABCL: int64 storage is a SIMPLE-VECTOR there
+      (ok (equalp #(1 2) (arrow-array-values (make-typed-arrow-array :int64 (vector 1 2))))
+          "a simple-vector is int64 storage where the Lisp upgrades it to T")
+      (ok (signals (make-typed-arrow-array :int64 (vector 1 2)) 'arrow-type-error)
+          "a simple-vector is not int64 storage where the Lisp specializes it"))
   (ok (signals (make-typed-arrow-array :int32 (make-array 2 :element-type '(signed-byte 32))
                                        :validity #(1))
                'arrow-type-error)))
+
+(deftest utf8-non-bmp-round-trips-octets
+  ;; ABCL holds U+1F600 as a surrogate pair; the column stores its 4 UTF-8
+  ;; octets on every Lisp (#10).
+  (let* ((s (concatenate 'string "a" (encoding-protocol:code-point-string #x1F600) "b"))
+         (octets (coerce #(#x61 #xF0 #x9F #x98 #x80 #x62) '(simple-array (unsigned-byte 8) (*))))
+         (a (make-arrow-array :utf8 (vector s :null "λ")))
+         (name (concatenate 'string "n" (encoding-protocol:code-point-string #x1D11E)))
+         (schema (make-arrow-schema (list (make-arrow-field :name name :type :utf8))))
+         (table (make-table schema :columns (list a))))
+    (multiple-value-bind (o start end) (array-value-octets a 0)
+      (ok (equalp octets (subseq o start end)) "string → 4-octet UTF-8"))
+    (ok (string= s (array-ref a 0)))
+    (ok (equal '(#x61 #x1F600 #x62) (encoding-protocol:string-code-points (array-ref a 0))))
+    (let ((b (make-typed-arrow-array
+              :utf8 octets
+              :offsets (make-array 2 :element-type '(signed-byte 32) :initial-contents '(0 6)))))
+      (ok (string= s (array-ref b 0)) "octets → string"))
+    (flet ((cell (tb) (array-ref (table-column tb name) 0)))
+      (dolist (fmt '(:file :stream))
+        (ok (string= s (cell (decode-ipc (encode-ipc table :format fmt))))
+            (format nil "IPC ~S" fmt)))
+      (dolist (dictionary '(nil t))
+        (ok (string= s (cell (decode (encode table :format :parquet :compression :uncompressed
+                                                   :dictionary dictionary)
+                                     :format :parquet)))
+            (format nil "Parquet dictionary ~S" dictionary)))
+      (ok (string= s (array-ref (c-round-trip a) 0)) "C Data"))))
 
 (deftest typed-combine-batches
   ;; batch lengths that are not multiples of 8 exercise the bit shifting

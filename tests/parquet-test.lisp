@@ -1,5 +1,11 @@
 (in-package #:arrow-protocol/tests)
 
+(defun codec-testable-p (codec)
+  "CODEC is loaded and works here. compression-backend-chipz cannot
+   decompress on ABCL yet (compression-protocol#27)."
+  (and (arrow-protocol::parquet-codec-available-p codec)
+       #+abcl (not (eq codec :gzip))))
+
 (deftest-parametrize parquet-scalar-roundtrip
     ((type values)
      (:int32 #(-1 0 42))
@@ -177,8 +183,10 @@
   (let* ((body (make-array 8 :element-type '(unsigned-byte 8)
                            :initial-contents '(1 0 0 0 2 0 0 0)))
          (hdr (list :type :dictionary :comp 8 :uncomp 8 :num-values 2)))
-    (ok (equalp body
-                (arrow-protocol::%decompress-page-body :gzip hdr body)))))
+    (if (not (codec-testable-p :gzip))
+        (skip "gzip codec not usable here")
+        (ok (equalp body
+                    (arrow-protocol::%decompress-page-body :gzip hdr body))))))
 
 (deftest parquet-codecs-when-loaded
   (let* ((schema (make-arrow-schema
@@ -186,7 +194,7 @@
          (table (table-from-rows (list (ht "c" 1) (ht "c" 2) (ht "c" 1))
                                  :schema schema)))
     (dolist (codec '(:uncompressed :snappy :gzip :zstd :brotli))
-      (when (arrow-protocol::parquet-codec-available-p codec)
+      (when (codec-testable-p codec)
         (ok (table= table
                     (decode (encode table :format :parquet
                                     :compression codec :dictionary t)
@@ -232,7 +240,7 @@
      ("foob" "Zm9vYg==")
      ("fooba" "Zm9vYmE=")
      ("foobar" "Zm9vYmFy"))
-  (let ((octets (babel:string-to-octets plain :encoding :utf-8)))
+  (let ((octets (encoding-protocol:encode plain :encoding :utf-8)))
     (ok (string= b64 (arrow-protocol::%base64-encode octets)))
     (ok (equalp octets (arrow-protocol::%base64-decode b64)))))
 
@@ -274,8 +282,8 @@
 (deftest-parametrize parquet-decompression-bomb
     ((codec)
      (:gzip) (:zstd) (:brotli) (:snappy))
-  (if (not (arrow-protocol::parquet-codec-available-p codec))
-      (skip (format nil "~S codec not loaded" codec))
+  (if (not (codec-testable-p codec))
+      (skip (format nil "~S codec not usable here" codec))
       (let* ((bomb (arrow-protocol::parquet-compress codec (%zeros (* 8 1024 1024))))
              (hdr (list :type :data :comp (length bomb) :uncomp 1024 :num-values 1)))
         (ok (< (length bomb) (* 1024 1024)) "8 MiB of zeros compresses small")

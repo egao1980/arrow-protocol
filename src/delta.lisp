@@ -126,7 +126,7 @@
 
 (defun %octets-of (v)
   (cond
-    ((stringp v) (babel:string-to-octets v :encoding :utf-8))
+    ((stringp v) (%utf8-octets v))
     ((vectorp v) v)
     (t (error 'arrow-encode-error :message "not a byte array"))))
 

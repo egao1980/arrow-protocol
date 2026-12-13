@@ -1,9 +1,10 @@
 (defsystem "arrow-protocol"
-  :version "0.6.2"
+  :version "0.6.3"
   :description "CLOS Apache Arrow / Parquet for cl-stack; implements serdes-protocol :arrow / :parquet"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ("babel" "cffi" "serdes-protocol" "encoding-protocol"
+  :depends-on ("cffi" "serdes-protocol"
+               (:version "encoding-protocol" "0.12.0")
                (:version "compression-protocol" "0.3.0")
                (:version "buffer-protocol" "0.3.0"))
   :properties (:cl-repo
@@ -32,7 +33,7 @@
 
 (defsystem "arrow-protocol/c-data"
   :description "Arrow C Data and C Stream Interface: zero-copy import, export to C consumers"
-  :depends-on ("arrow-protocol" "cffi" "babel" "uiop" "bordeaux-threads"
+  :depends-on ("arrow-protocol" "cffi" "uiop" "bordeaux-threads"
                (:version "buffer-protocol" "0.3.0"))
   :serial t
   :pathname "src/c-data"

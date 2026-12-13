@@ -263,7 +263,7 @@
          (size (%struct-size 'c-arrow-schema))
          (structs (%block h (* size (length children))))
          (ptrs (%block h (* 8 (length children)))))
-    (flet ((str (s) (let ((p (cffi:foreign-string-alloc s :encoding :utf-8)))
+    (flet ((str (s) (let ((p (arrow::%foreign-utf8-alloc s)))
                       (push p (export-handle-blocks h))
                       p)))
       (loop for ccf in children for i from 0
@@ -304,7 +304,7 @@
   (unless (cffi:null-pointer-p (stream-state-last-error state))
     (cffi:foreign-string-free (stream-state-last-error state)))
   (setf (stream-state-last-error state)
-        (cffi:foreign-string-alloc (princ-to-string condition) :encoding :utf-8)))
+        (arrow::%foreign-utf8-alloc (princ-to-string condition))))
 
 (defconstant +einval+ 22)
 

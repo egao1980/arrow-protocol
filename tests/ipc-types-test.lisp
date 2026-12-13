@@ -14,7 +14,7 @@
   (let ((tb (fixture-table "large-view.arrow")))
     (ok (equal '(:utf8 :binary (:list :int32) (:list :int16) :utf8 :binary) (field-types tb))
         "large / view / fixed-size list read as their value types")
-    (ok (equal (list "a" :null (coerce '(#\h #\LATIN_SMALL_LETTER_E_WITH_ACUTE #\l #\l #\o) 'string))
+    (ok (equal (list "a" :null (coerce (list #\h (code-char #xE9) #\l #\l #\o) 'string))
                (cells-of tb "ls"))
         "large_string")
     (ok (equalp (list (octs 0 1) (octs) :null) (cells-of tb "lb")) "large_binary")
@@ -22,7 +22,7 @@
     (ok (equalp (list #(1 2) :null (vector 3 :null)) (cells-of tb "fl")) "fixed_size_list<int16, 2>")
     (ok (equal (list "short" :null "a string longer than twelve octets") (cells-of tb "sv"))
         "string_view: inline, null, out of line")
-    (ok (equalp (list (octs 1 2 3) (babel:string-to-octets "binary view payload > 12") :null)
+    (ok (equalp (list (octs 1 2 3) (encoding-protocol:encode "binary view payload > 12") :null)
                 (cells-of tb "bv"))
         "binary_view: inline, out of line, null")))
 

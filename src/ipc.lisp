@@ -662,7 +662,7 @@
                     (when (minusp len)
                       (error 'arrow-decode-error :message (format nil "view ~D: negative length" i)))
                     (if utf8
-                        (babel:octets-to-string body :start start :end end :encoding :utf-8)
+                        (%utf8-string body :start start :end end)
                         (subseq body start end))))
                 :null)))
     (values (make-arrow-array spec out) node-i (+ buf-i 1 nbuf))))
