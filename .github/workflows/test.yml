@@ -10,3 +10,14 @@ on:
 jobs:
   test:
     uses: egao1980/cl-repository/.github/workflows/test-system.yml@main
+
+  # ABCL: typed storage falls back to per-element copies and boxed
+  # SIMPLE-VECTORs for floats and 64-bit integers (#10).
+  test-abcl:
+    uses: egao1980/cl-repository/.github/workflows/test-system-impl.yml@main
+    permissions:
+      contents: read
+      packages: read
+    with:
+      lisp: abcl-bin
+      timeout-minutes: 60

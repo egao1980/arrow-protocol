@@ -232,3 +232,38 @@
                                                              :message "float16 NaN has no Lisp value")))
           ((zerop e) (* sign (scale-float (float m 1f0) -24)))
           (t (* sign (scale-float (float (+ 1024 m) 1f0) (- e 25)))))))
+
+;;; UTF-8 text through encoding-protocol. ABCL holds a code point past
+;;; U+FFFF as a surrogate pair of characters; encoding-protocol maps the
+;;; pair to and from its one 4-octet sequence, where Babel and CFFI there
+;;; write two 3-octet ones and reject the 4-octet form (#10).
+
+(defun %utf8-octets (string)
+  "The UTF-8 octets of STRING."
+  (encoding-protocol:encode string :encoding :utf-8))
+
+(defun %utf8-string (octets &key (start 0) (end (length octets)))
+  "The string of the UTF-8 OCTETS from START to END."
+  (encoding-protocol:decode-octets
+   (if (and (zerop start) (= end (length octets)) (typep octets 'octets))
+       octets
+       (subseq octets start end))
+   :encoding :utf-8))
+
+(defun %foreign-utf8-string (pointer &optional count)
+  "The string of COUNT UTF-8 octets at POINTER; NIL COUNT reads up to a NUL."
+  (let ((n (or count (loop for i from 0
+                           until (zerop (cffi:mem-aref pointer :uint8 i))
+                           finally (return i)))))
+    (if (zerop n)
+        ""
+        (%utf8-string (stack-buffer:foreign-to-vector pointer n)))))
+
+(defun %foreign-utf8-alloc (string)
+  "A NUL-terminated UTF-8 copy of STRING in foreign memory (CFFI:FOREIGN-FREE it)."
+  (let* ((octets (%utf8-octets string))
+         (n (length octets))
+         (p (cffi:foreign-alloc :uint8 :count (1+ n))))
+    (dotimes (i n) (setf (cffi:mem-aref p :uint8 i) (aref octets i)))
+    (setf (cffi:mem-aref p :uint8 n) 0)
+    p))

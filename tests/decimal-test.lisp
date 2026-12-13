@@ -31,7 +31,18 @@
   (coerce (arrow-array-values (table-column table "d")) 'list))
 
 (defun expected-decimals (values)
-  (mapcar (lambda (v) (if (floatp v) (rationalize v) v)) values))
+  (mapcar (lambda (v) (if (floatp v) (arrow-protocol::%float-rational v) v)) values))
+
+(deftest float-rational-is-the-simplest
+  ;; CL:RATIONALIZE on ABCL is the exact binary value (#10)
+  (ok (= 617/50 (arrow-protocol::%float-rational 12.34d0)))
+  (ok (= 617/50 (arrow-protocol::%float-rational 12.34f0)))
+  (ok (= 1/10 (arrow-protocol::%float-rational 0.1d0)))
+  (ok (= -1/400 (arrow-protocol::%float-rational -2.5d-3)))
+  (ok (= 0 (arrow-protocol::%float-rational 0d0)))
+  (ok (= (rational 1d30) (arrow-protocol::%float-rational 1d30)))
+  (ok (= 1234 (decimal-unscaled 12.34f0 2)))
+  (ok (eq :scale (decimal-failure-reason (lambda () (decimal-unscaled 0.1d0 0))))))
 
 (deftest decimal-cells-are-values
   (ok (= 1234500 (decimal-unscaled 12345 2)) "an integer is the value, not the unscaled integer")

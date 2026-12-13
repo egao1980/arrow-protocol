@@ -71,7 +71,7 @@
 (defun %c-string (pointer)
   (if (cffi:null-pointer-p pointer)
       nil
-      (cffi:foreign-string-to-lisp pointer :encoding :utf-8)))
+      (arrow::%foreign-utf8-string pointer)))
 
 (defun release-c-struct (pointer type)
   "Call the release callback of the C Data struct at POINTER, unless it is

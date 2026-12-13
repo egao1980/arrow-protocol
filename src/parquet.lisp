@@ -65,7 +65,7 @@
 
 (defun tw-bin-value (w octets)
   (let ((o (if (stringp octets)
-               (babel:string-to-octets octets :encoding :utf-8)
+               (%utf8-octets octets)
                octets)))
     (tw-uvarint w (length o))
     (loop for b across o do (vector-push-extend b (tw-buf w)))))
@@ -124,7 +124,7 @@
     (subseq (tr-buf r) s (+ s n))))
 
 (defun tr-string (r)
-  (babel:octets-to-string (tr-bin r) :encoding :utf-8))
+  (%utf8-string (tr-bin r)))
 
 (defun tr-list-header (r)
   (let ((b (aref (tr-buf r) (tr-pos r))))
@@ -861,7 +861,7 @@
      (%write-i64-vec out (if (eq v :null) 0 (%double-float-bits v))))
     (:byte-array
      (let ((o (if (stringp v)
-                  (babel:string-to-octets v :encoding :utf-8)
+                  (%utf8-octets v)
                   v)))
        (%write-i32-vec out (length o))
        (%append-octets out o)))
@@ -873,7 +873,7 @@
                 do (vector-push-extend b out)))
          (t
           (let ((o (if (stringp v)
-                       (babel:string-to-octets v :encoding :utf-8)
+                       (%utf8-octets v)
                        v)))
             (loop for i from 0 below w
                   do (vector-push-extend (if (< i (length o)) (aref o i) 0) out)))))))))
@@ -948,7 +948,7 @@
                     (incf p len)
                     (setf (aref out i)
                           (if (and (eq (type-head spec) :utf8) (not *byte-array-octets*))
-                              (babel:octets-to-string slice :encoding :utf-8)
+                              (%utf8-string slice)
                               slice))))))
       (:fixed-len-byte-array
        (let ((w (%decimal-flba-width spec type-length)))
@@ -1229,7 +1229,7 @@
          (decode-delta-length-byte-array buf start end count)
        (values (if (eq (type-head spec) :utf8)
                    (map 'vector (lambda (o)
-                                  (babel:octets-to-string o :encoding :utf-8))
+                                  (%utf8-string o))
                         octets)
                    octets)
                p)))
@@ -1237,7 +1237,7 @@
      (multiple-value-bind (octets p) (decode-delta-byte-array buf start end count)
        (values (if (eq (type-head spec) :utf8)
                    (map 'vector (lambda (o)
-                                  (babel:octets-to-string o :encoding :utf-8))
+                                  (%utf8-string o))
                         octets)
                    octets)
                p)))

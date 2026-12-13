@@ -62,7 +62,7 @@
 (defun fbb-string (b string)
   "FlatBuffers string: int32 length, bytes, NUL. Pad after NUL so the
    length word stays 4-aligned with no gap before the bytes."
-  (let* ((octets (babel:string-to-octets string :encoding :utf-8))
+  (let* ((octets (%utf8-octets string))
          (n (length octets))
          (payload (1+ n))
          (pad (mod (- 4 (mod payload 4)) 4)))
@@ -205,8 +205,7 @@
   (let ((obj (fb-indirect buf table slot)))
     (when obj
       (let ((len (%u32le buf obj)))
-        (babel:octets-to-string buf :encoding :utf-8
-                                    :start (+ obj 4) :end (+ obj 4 len))))))
+        (%utf8-string buf :start (+ obj 4) :end (+ obj 4 len))))))
 
 (defun fb-vector-len (buf vec)
   (%u32le buf vec))

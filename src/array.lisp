@@ -125,12 +125,11 @@
           (utf8 (eq (type-head (arrow-array-type array)) :utf8)))
       (cond ((not (%bufferp data))
              (if utf8
-                 (babel:octets-to-string data :start a :end z :encoding :utf-8)
+                 (%utf8-string data :start a :end z)
                  (subseq data a z)))
             (utf8 (if (= a z)
                       ""
-                      (cffi:foreign-string-to-lisp (%storage-pointer data a)
-                                                   :count (- z a) :encoding :utf-8)))
+                      (%foreign-utf8-string (%storage-pointer data a) (- z a))))
             (t (stack-buffer:foreign-to-vector (%storage-pointer data a) (- z a)))))))
 
 (defun array-ref (array index)
@@ -248,9 +247,9 @@
   (incf (column-builder-null-count b)))
 
 (defun %value-octets (value spec)
-  (cond ((stringp value) (babel:string-to-octets value :encoding :utf-8))
+  (cond ((stringp value) (%utf8-octets value))
         ((and (symbolp value) (eq (type-head spec) :utf8))
-         (babel:string-to-octets (string value) :encoding :utf-8))
+         (%utf8-octets (string value)))
         ((typep value '(vector (unsigned-byte 8))) value)
         ((and (vectorp value) (every (lambda (x) (typep x '(unsigned-byte 8))) value))
          (coerce value '(vector (unsigned-byte 8))))

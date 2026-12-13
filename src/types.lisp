@@ -121,6 +121,26 @@
                     :feature :decimal
                     :message (format nil "precision ~D > 76" p))))))
 
+(defun %simplest-rational-between (a b)
+  "The rational with the smallest denominator strictly between A and B
+   (0 <= A < B; B NIL is infinity)."
+  (let ((fl (floor a)))
+    (if (or (null b) (< (1+ fl) b))
+        (1+ fl)
+        (+ fl (/ (%simplest-rational-between (/ (- b fl))
+                                             (if (= a fl) nil (/ (- a fl)))))))))
+
+(defun %float-rational (x)
+  "The simplest rational that reads back as float X: 12.34d0 → 617/50.
+   CL:RATIONALIZE may return the exact binary value (ABCL does), so decimals
+   go through this one on every Lisp."
+  (multiple-value-bind (frac expo sign) (integer-decode-float x)
+    (if (or (zerop frac) (>= expo 0))
+        (rational x)
+        (let ((den (ash 1 (- 1 expo))))
+          (* sign (%simplest-rational-between (/ (1- (* 2 frac)) den)
+                                              (/ (1+ (* 2 frac)) den)))))))
+
 (defun decimal-unscaled (value scale &optional precision)
   "The unscaled integer of decimal VALUE (a real: the decimal's value) at
    SCALE: VALUE * 10^SCALE. Signals DECIMAL-NOT-REPRESENTABLE when that is
@@ -131,7 +151,7 @@
                  (error 'decimal-not-representable
                         :value value :precision precision :scale scale :reason reason)))
           (unless (realp value) (fail :not-a-number))
-          (let ((u (* (if (floatp value) (rationalize value) value) (expt 10 scale))))
+          (let ((u (* (if (floatp value) (%float-rational value) value) (expt 10 scale))))
             (unless (integerp u) (fail :scale))
             (when (and precision (>= (abs u) (expt 10 precision))) (fail :precision))
             (return u)))
@@ -144,7 +164,7 @@
         :test (lambda (c) (or (null c)
                               (not (typep c 'decimal-not-representable))
                               (eq (decimal-not-representable-reason c) :scale)))
-        (setf value (/ (round (* (if (floatp value) (rationalize value) value)
+        (setf value (/ (round (* (if (floatp value) (%float-rational value) value)
                                  (expt 10 scale)))
                        (expt 10 scale)))))))
 
