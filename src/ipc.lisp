@@ -974,19 +974,75 @@
                     (setf pos (+ body-off (%pad8 body-len))))))))
     (values (%ipc-reader-schema reader) (nreverse batches))))
 
+;;; An IPC file is read through its footer, as the format asks: the
+;;; schema is the footer's, and the dictionaries and record batches are the
+;;; messages its blocks point at. The stream part before the footer is not
+;;; scanned: polars writes its leading Schema message with no prefix (#31).
+
+(defun %ipc-file-footer (octets)
+  "The Footer flatbuffer of the IPC file OCTETS: magic, stream part, footer,
+   footer length (int32), magic."
+  (let* ((n (length octets))
+         (flen (if (>= n 18) (%i32le octets (- n 10)) 0))
+         (start (- n 10 flen)))
+    (unless (and (plusp flen)
+                 (>= start 8)
+                 (equalp (subseq octets (- n 6)) +arrow-magic+))
+      (error 'arrow-decode-error :message "IPC file footer missing or truncated"))
+    (subseq octets start (- n 10))))
+
+(defun %ipc-file-blocks (footer slot)
+  "Footer SLOT (2 dictionaries, 3 recordBatches) → list of
+   (offset metadata-length body-length)."
+  (mapcar (lambda (p)
+            (list (%i64le footer p) (%i32le footer (+ p 8)) (%i64le footer (+ p 16))))
+          (or (fb-struct-vector footer (fb-root footer) slot 24) '())))
+
+(defun %ipc-read-block (reader octets file-block header-type)
+  "Apply the message at FILE-BLOCK to READER (%IPC-READ-MESSAGE); its
+   header must be HEADER-TYPE (2 DictionaryBatch, 3 RecordBatch). The
+   message prefix is the continuation marker and the length, or the
+   length alone (pre-1.0 files); metadata-length covers prefix and padding."
+  (destructuring-bind (offset meta-len body-len) file-block
+    (unless (and (>= offset 8) (>= meta-len 8) (>= body-len 0)
+                 (<= (+ offset meta-len body-len) (length octets)))
+      (error 'arrow-decode-error :message "IPC file block out of range"))
+    (let* ((legacy (/= (%u32le octets offset) +ipc-continuation+))
+           (fb-start (+ offset (if legacy 4 8)))
+           (fb-end (+ fb-start (%u32le octets (if legacy offset (+ offset 4))))))
+      (unless (<= fb-end (+ offset meta-len))
+        (error 'arrow-decode-error :message "IPC file block metadata overruns its length"))
+      (let* ((meta (subseq octets fb-start fb-end))
+             (msg-type (fb-u8-field meta (fb-root meta) 1 0)))
+        (unless (= header-type msg-type)
+          (error 'arrow-decode-error
+                 :message (format nil "IPC file block at ~D: message type ~D, expected ~D"
+                                  offset msg-type header-type)))
+        (%ipc-read-message reader meta octets (+ offset meta-len))))))
+
+(defun %decode-ipc-file (octets)
+  "IPC file OCTETS → table, read through the footer."
+  (let* ((footer (%ipc-file-footer octets))
+         (schema-table (or (fb-indirect footer (fb-root footer) 1)
+                           (error 'arrow-decode-error :message "IPC file missing schema")))
+         (reader (%make-ipc-reader)))
+    (multiple-value-bind (schema wires dictionary-fields) (%read-schema footer schema-table)
+      (setf (%ipc-reader-schema reader) schema
+            (%ipc-reader-wires reader) wires
+            (%ipc-reader-dictionary-fields reader) dictionary-fields))
+    (dolist (blk (%ipc-file-blocks footer 2))
+      (%ipc-read-block reader octets blk 2))
+    (%make-table :schema (%ipc-reader-schema reader)
+                 :batches (loop for blk in (%ipc-file-blocks footer 3)
+                                collect (%ipc-read-block reader octets blk 3)))))
+
 (defun decode-ipc (octets)
   (when (< (length octets) 6)
     (error 'arrow-decode-error :message "truncated IPC"))
   (let ((octets (if (typep octets 'octets) octets (coerce octets 'octets))))
     (if (and (>= (length octets) 8)
              (equalp (subseq octets 0 6) +arrow-magic+))
-        (let* ((flen (%u32le octets (- (length octets) 10)))
-               (footer-start (- (length octets) 10 flen)))
-          (multiple-value-bind (schema batches)
-              (%parse-messages octets :start 8 :end footer-start)
-            (unless schema
-              (error 'arrow-decode-error :message "IPC file missing schema"))
-            (%make-table :schema schema :batches batches)))
+        (%decode-ipc-file octets)
         (multiple-value-bind (schema batches) (%parse-messages octets)
           (unless schema
             (error 'arrow-decode-error :message "IPC stream missing schema"))

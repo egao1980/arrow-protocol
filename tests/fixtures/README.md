@@ -27,3 +27,12 @@ a Null column has only a FieldNode, no buffers) and `null-column.parquet`
 logical type): pyarrow 26.0.1, same `gen-xcheck.py` (#25;
 `null-column-test.lisp` spells the expected values out). Pass files that
 arrow-protocol wrote as extra arguments to print pyarrow's view of them.
+
+`polars.arrow`, `polars-oldest.arrow` (CompatLevel.oldest: large_string),
+`polars-batches.arrow` (two record batches), `polars.arrows` (stream),
+`polars-zstd.arrow` / `polars-lz4.arrow` (compressed bodies, refused with
+ARROW-UNSUPPORTED-TYPE): polars 2.2.0, `uv run --with polars==2.2.0 --with
+pyarrow==26.0.1 python -I gen-polars.py <dir>` (#31). polars writes the file's
+leading Schema message with no continuation marker or length; the reader takes
+the schema and blocks from the footer. `polars-ipc.sexp` holds pyarrow's
+reading of each file (`polars-ipc-test.lisp`).
