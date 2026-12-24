@@ -45,7 +45,7 @@
 
 (defsystem "arrow-protocol/tests"
   :depends-on ("arrow-protocol" "arrow-protocol/c-data" "serdes-protocol"
-               "compression-backend-chipz" "rove")
+               "compression-backend-chipz" (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2"))
   :pathname "tests"
   :serial t
   :components ((:file "package")
