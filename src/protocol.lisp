@@ -20,7 +20,7 @@
   "Encode VALUE. FORMAT is :arrow (IPC file) or :parquet."
   (let ((table (%as-table value :schema schema)))
     (ecase format
-      (:arrow (encode-ipc table :format :file))
+      (:arrow (encode-ipc table :format :file :key-value-metadata key-value-metadata))
       (:parquet (encode-parquet table
                                 :compression compression
                                 :dictionary (if (null dictionary) t dictionary)

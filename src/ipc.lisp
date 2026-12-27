@@ -80,24 +80,45 @@
                                             :type (or (second (type-args spec)) :null))))))
       (t nil))))
 
+(defun %write-metadata (b metadata)
+  "Mark of the KeyValue vector of METADATA, or NIL when there is none."
+  (when metadata
+    (fbb-vector b (loop for (key . value) in metadata
+                        collect (let ((k (fbb-string b key))
+                                      (v (fbb-string b value)))
+                                  (fbb-table b `((0 . (:off ,k)) (1 . (:off ,v)))))))))
+
+(defun %read-metadata (buf table slot)
+  "The KeyValue vector at SLOT of TABLE as an alist."
+  (loop for entry in (fb-offset-vector buf table slot)
+        for value = (fb-indirect buf entry 1)
+        collect (cons (or (fb-string-field buf entry 0) "")
+                      (if value
+                          (%metadata-value (subseq buf (+ value 4) (+ value 4 (%u32le buf value))))
+                          ""))))
+
 (defun %write-field (b field)
   (let* ((name-m (fbb-string b (arrow-field-name field)))
          (kids (%field-children field))
          (kid-ms (mapcar (lambda (k) (%write-field b k)) kids))
          (kids-v (when kid-ms (fbb-vector b kid-ms)))
+         (metadata-v (%write-metadata b (arrow-field-metadata field)))
          (type-m (%write-type-table b (arrow-field-type field)))
          (union-id (%type-union-id (type-head (arrow-field-type field)))))
     (fbb-table b `((0 . (:off ,name-m))
                    (1 . (:bool ,(arrow-field-nullable field)))
                    (2 . (:u8 ,union-id))
                    (3 . (:off ,type-m))
-                   ,@(when kids-v `((5 . (:off ,kids-v))))))))
+                   ,@(when kids-v `((5 . (:off ,kids-v))))
+                   ,@(when metadata-v `((6 . (:off ,metadata-v))))))))
 
 (defun %write-schema (b schema)
   (let* ((fms (mapcar (lambda (f) (%write-field b f)) (arrow-schema-fields schema)))
-         (fv (fbb-vector b fms)))
+         (fv (fbb-vector b fms))
+         (metadata-v (%write-metadata b (arrow-schema-metadata schema))))
     (fbb-table b `((0 . (:i16 0))             ; little endian
-                   (1 . (:off ,fv))))))
+                   (1 . (:off ,fv))
+                   ,@(when metadata-v `((2 . (:off ,metadata-v))))))))
 
 (defun %write-message (b header-id header-mark body-length)
   (fbb-table b `((0 . (:i16 4))               ; V5
@@ -395,12 +416,13 @@
     (%write-uint-le out pos 4 +ipc-continuation+)
     out))
 
-(defun encode-ipc-file (table)
+(defun encode-ipc-file (table &optional key-value-metadata)
   (let* ((messages (%table-messages table))
          (payload-size (loop for m in messages sum (%message-size m)))
          (blocks '())
          (b (make-fbb))
-         (sch (%write-schema b (arrow-table-schema table))))
+         (sch (%write-schema b (arrow-table-schema table)))
+         (metadata-v (%write-metadata b (%metadata-alist key-value-metadata))))
     ;; File Block: absolute offset, metaDataLength (prefix + padded
     ;; flatbuffer), bodyLength. Dictionary blocks are not written.
     (let ((pos 8))
@@ -419,7 +441,8 @@
     (let* ((rb-v (fbb-u32 b (length blocks)))
            (footer (fbb-table b `((0 . (:i16 4))
                                   (1 . (:off ,sch))
-                                  (3 . (:off ,rb-v)))))
+                                  (3 . (:off ,rb-v))
+                                  ,@(when metadata-v `((4 . (:off ,metadata-v)))))))
            (fb (fbb-finish b footer))
            (out (make-array (+ 8 payload-size (length fb) 10)
                             :element-type '(unsigned-byte 8) :initial-element 0))
@@ -550,7 +573,8 @@
             (push (list* id spec value-wire) *ipc-dictionary-fields*)
             (setf (%wire-dict-id wire) id
                   (%wire-index-type wire) index-type)))
-        (values (make-arrow-field :name name :type spec :nullable nullable)
+        (values (%with-read-metadata (make-arrow-field :name name :type spec :nullable nullable)
+                                     (%read-metadata buf table 6))
                 wire)))))
 
 (defun %read-schema (buf table)
@@ -563,7 +587,7 @@
       (multiple-value-bind (f w) (%read-field buf tbl)
         (push f fields)
         (push w wires)))
-    (values (make-arrow-schema (nreverse fields))
+    (values (%with-read-metadata (make-arrow-schema (nreverse fields)) (%read-metadata buf table 2))
             (nreverse wires)
             (reverse *ipc-dictionary-fields*))))
 
@@ -1048,7 +1072,17 @@
             (error 'arrow-decode-error :message "IPC stream missing schema"))
           (%make-table :schema schema :batches batches)))))
 
-(defun encode-ipc (table &key (format :file))
+(defun encode-ipc (table &key (format :file) key-value-metadata)
+  "FORMAT :FILE or :STREAM. KEY-VALUE-METADATA goes into the footer of a file;
+a stream has none."
   (ecase format
-    (:file (encode-ipc-file table))
-    (:stream (encode-ipc-stream table))))
+    (:file (encode-ipc-file table key-value-metadata))
+    (:stream (when key-value-metadata
+               (error 'arrow-encode-error
+                      :message "an IPC stream has no file metadata; use the schema's"))
+             (encode-ipc-stream table))))
+
+(defun ipc-key-value-metadata (octets)
+  "The footer metadata of the IPC file OCTETS as (key . value) conses; no data is decoded."
+  (let ((footer (%ipc-file-footer octets)))
+    (%read-metadata footer (fb-root footer) 4)))

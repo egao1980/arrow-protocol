@@ -108,6 +108,32 @@
 ;;; nothing is rounded silently. Floats are read with RATIONALIZE (12.34d0
 ;;; → 617/50), the shortest rational the float stands for.
 
+(defun %reserved-key-p (key field)
+  "True for a key only the library writes. The extension keys belong on a field."
+  (or (string= key "ARROW:schema")
+      (and (not field) (eql 0 (search "ARROW:extension:" key)))))
+
+(defun %metadata-alist (metadata &key field)
+  "METADATA (an alist or a hash table) as a fresh alist with string keys and
+values that are strings or octets. Anything else, or a reserved key, is an
+ARROW-SCHEMA-ERROR."
+  (flet ((bad (control &rest args)
+           (error 'arrow-schema-error :message (apply #'format nil control args))))
+    (loop for pair in (if (hash-table-p metadata)
+                          (loop for k being the hash-keys of metadata using (hash-value v)
+                                collect (cons k v))
+                          metadata)
+          for (key . value) = (if (consp pair) pair (bad "metadata entry ~S is not a (key . value) pair" pair))
+          do (unless (stringp key) (bad "metadata key ~S is not a string" key))
+             (when (%reserved-key-p key field) (bad "metadata key ~S is reserved" key))
+          collect (cons key
+                        (typecase value
+                          (string value)
+                          (vector (if (every (lambda (o) (typep o '(unsigned-byte 8))) value)
+                                      (coerce value '(simple-array (unsigned-byte 8) (*)))
+                                      (bad "metadata value of ~S is neither a string nor octets" key)))
+                          (t (bad "metadata value of ~S is neither a string nor octets" key)))))))
+
 (defun decimal-byte-width (spec)
   "Octets per value of decimal SPEC in Arrow: its bit width / 8; by default
    16 (decimal128) up to 38 digits, else 32 (decimal256)."
@@ -203,15 +229,18 @@
   name type (nullable t) metadata)
 
 (defun make-arrow-field (&key name type (nullable t) metadata)
+  "METADATA: an alist (or hash table) of strings; a value may also be octets.
+The key ARROW:schema is refused."
   (%make-arrow-field :name (if (stringp name) name (string-downcase (string name)))
                      :type (normalize-arrow-type type)
                      :nullable nullable
-                     :metadata metadata))
+                     :metadata (%metadata-alist metadata :field t)))
 
 (defstruct (arrow-schema (:constructor %make-arrow-schema))
   fields metadata)
 
 (defun make-arrow-schema (fields &key metadata)
+  "METADATA as for MAKE-ARROW-FIELD; the ARROW:extension:* keys are refused too."
   (%make-arrow-schema
    :fields (map 'list
                 (lambda (f)
@@ -223,7 +252,16 @@
                                                       (third f)
                                                       t))))
                 fields)
-   :metadata metadata))
+   :metadata (%metadata-alist metadata)))
+
+(defun %with-read-metadata (object metadata)
+  "OBJECT, a new field or schema, with METADATA as a reader found it: a foreign
+file may hold any key."
+  (when metadata
+    (etypecase object
+      (arrow-field (setf (arrow-field-metadata object) metadata))
+      (arrow-schema (setf (arrow-schema-metadata object) metadata))))
+  object)
 
 (defun schema-field-named (schema name)
   (find (string name) (arrow-schema-fields schema)
