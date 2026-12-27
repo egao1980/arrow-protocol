@@ -84,7 +84,7 @@
          (cond ((<= p 9) :int32)
                ((<= p 18) :int64)
                (t :fixed-len-byte-array))))
-      (:fixed-size-binary :fixed-len-byte-array)
+      ((:fixed-size-binary :float16) :fixed-len-byte-array)
       (:null :int32)
       (t nil))))
 
@@ -168,7 +168,8 @@
                                    (:decimal
                                     (let ((p (or (decimal-precision spec) 38)))
                                       (when (> p 18) (if (<= p 38) 16 32))))
-                                   (:fixed-size-binary (or (first (type-args spec)) 16)))
+                                   (:fixed-size-binary (or (first (type-args spec)) 16))
+                                   (:float16 2))
                     :precision (when (eq head :decimal) (decimal-precision spec))
                     :scale (when (eq head :decimal) (decimal-scale spec)))))
          node)))))
@@ -287,7 +288,7 @@
         (source (pq-node-source-type node)))
     (cond ((eq value :null) value)
           ((and (consp type) (eq (type-head type) :decimal))
-           (%decimal-wire-unscaled value type (%decimal-flba-width type)))
+           (%decimal-wire-unscaled value type (%flba-width type)))
           (source (let ((x (/ (* value (%temporal-scale source)) (%temporal-scale type))))
                     (if (integerp x) x (floor x))))
           (t value))))
