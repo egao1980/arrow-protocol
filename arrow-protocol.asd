@@ -1,9 +1,10 @@
 (defsystem "arrow-protocol"
-  :version "0.7.0"
+  :version "0.7.1"
   :description "CLOS Apache Arrow / Parquet for cl-stack; implements serdes-protocol :arrow / :parquet"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ("cffi" "serdes-protocol"
+               (:version "binary-protocol" "0.3.0")
                (:version "encoding-protocol" "0.12.0")
                (:version "compression-protocol" "0.3.0")
                (:version "buffer-protocol" "0.3.0"))
@@ -45,6 +46,7 @@
 
 (defsystem "arrow-protocol/tests"
   :depends-on ("arrow-protocol" "arrow-protocol/c-data" "serdes-protocol"
+               (:version "binary-protocol" "0.3.0")
                "compression-backend-chipz" (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2"))
   :pathname "tests"
   :serial t
@@ -62,7 +64,8 @@
                (:file "null-column-test")
                (:file "combine-storage-test")
                (:file "polars-ipc-test")
-               (:file "metadata-test"))
+               (:file "metadata-test")
+               (:file "float-bits-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))
