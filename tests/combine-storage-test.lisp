@@ -83,10 +83,7 @@
     (ok (signals (combine-batches table :storage :heap) 'type-error))))
 
 (deftest combine-batches-empty-table
-  (dolist (storage (list :lisp
-                         ;; ABCL: an empty :static buffer fails (buffer-protocol#9)
-                         #-abcl :static
-                         :foreign))
+  (dolist (storage '(:lisp :static :foreign))
     (let ((batch (combine-batches (combine-table '()) :storage storage)))
       (ok (= 0 (arrow-record-batch-length batch)) (format nil "~S empty" storage))
       (ok (= 6 (length (arrow-record-batch-columns batch))))
