@@ -1,5 +1,5 @@
 (defsystem "arrow-protocol"
-  :version "0.7.2"
+  :version "0.8.0"
   :description "CLOS Apache Arrow / Parquet for cl-stack; implements serdes-protocol :arrow / :parquet"
   :author "Nikolai Matiushev"
   :license "MIT"

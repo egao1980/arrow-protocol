@@ -77,7 +77,7 @@
     (ok (null (getf kv :logical)))))
 
 (deftest parquet-unsupported-leaf-signals
-  (ok (signals (encode (make-table (make-arrow-schema '(("h" :float16)))
+  (ok (signals (encode (make-table (make-arrow-schema '(("h" :no-such-type)))
                                    :columns (list (make-arrow-array :float16 '(1.5f0))))
                        :format :parquet)
                'arrow-unsupported-type)))

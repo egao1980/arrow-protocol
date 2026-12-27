@@ -229,7 +229,7 @@
   "NODE gets a LogicalType (an empty one would be UNDEFINED to readers)."
   (let ((spec (pq-node-arrow-type node)))
     (or (and (null (pq-node-children node))
-             (member (type-head spec) '(:time32 :time64 :timestamp :null)))
+             (member (type-head spec) '(:time32 :time64 :timestamp :null :float16)))
         (member (pq-node-converted node)
                 '(:utf8 :map :list :enum :decimal :date :json
                   :int-8 :int-16 :int-32 :int-64 :uint-8 :uint-16 :uint-32 :uint-64)))))
@@ -247,7 +247,8 @@
         (:timestamp
          (%write-time-unit-type w 8 (and (second (type-args spec)) t) (first (type-args spec))))
         ;; UNKNOWN: always null (as Arrow C++ writes a null column)
-        (:null (tw-field w 11 +t-struct+) (tw-start-struct w) (tw-end-struct w)))
+        (:null (tw-field w 11 +t-struct+) (tw-start-struct w) (tw-end-struct w))
+        (:float16 (tw-field w 15 +t-struct+) (tw-start-struct w) (tw-end-struct w)))
       (case (if (member (type-head spec) '(:time32 :time64 :timestamp :null)) nil cv)
         (:utf8 (tw-field w 1 +t-struct+) (tw-start-struct w) (tw-end-struct w))
         (:map (tw-field w 2 +t-struct+) (tw-start-struct w) (tw-end-struct w))
@@ -463,6 +464,7 @@
           (11 (tr-skip r ty) (setf kind :unknown))
           (12 (tr-skip r ty) (setf kind :json))
           (14 (tr-skip r ty) (setf kind :uuid))
+          (15 (tr-skip r ty) (setf kind :float16))
           (t (tr-skip r ty)))))
     (list :kind kind :precision precision :scale scale
           :bit-width bit-width :signed signed :unit ts-unit :utc utc)))
@@ -621,6 +623,7 @@
       ((eq cv :uint-8) :uint8) ((eq cv :uint-16) :uint16)
       ((eq cv :uint-32) :uint32) ((eq cv :uint-64) :uint64)
       ((eq kind :uuid) '(:fixed-size-binary 16))
+      ((and (eq kind :float16) (eq phys :fixed-len-byte-array) (eql tl 2)) :float16)
       ((eq phys :boolean) :bool)
       ((eq phys :float) :float32)
       ((eq phys :double) :float64)
@@ -814,15 +817,18 @@ its metadata."
 (defun %plain-one (v physical spec)
   (plain-encode (vector v) physical spec))
 
-(defun %decimal-flba-width (spec &optional type-length)
+(defun %flba-width (spec &optional type-length)
+  "Octets of a FIXED_LEN_BYTE_ARRAY value of SPEC."
   (or type-length
-      (if (eq (type-head spec) :decimal)
-          (let ((p (or (decimal-precision spec) 38)))
-            (cond ((<= p 9) 4)
-                  ((<= p 18) 8)
-                  ((<= p 38) 16)
-                  (t 32)))
-          (or (first (type-args spec)) 16))))
+      (case (type-head spec)
+        (:decimal
+         (let ((p (or (decimal-precision spec) 38)))
+           (cond ((<= p 9) 4)
+                 ((<= p 18) 8)
+                 ((<= p 38) 16)
+                 (t 32))))
+        (:float16 2)
+        (t (or (first (type-args spec)) 16)))))
 
 (defun %decimal-be (unscaled width)
   (let ((u (if (minusp unscaled) (+ unscaled (ash 1 (* 8 width))) unscaled))
@@ -843,6 +849,28 @@ its metadata."
       (decf u (ash 1 (* 8 w))))
     u))
 
+(defun %flba-octets (v spec width)
+  "The FIXED_LEN_BYTE_ARRAY(WIDTH) octets of V: decimals big-endian, float16
+little-endian binary16, binary padded with 0."
+  (case (type-head spec)
+    (:decimal (%decimal-be (if (eq v :null) 0 v) width))
+    (:float16
+     (let ((h (if (eq v :null) 0 (%single-to-half v)))
+           (octets (make-array 2 :element-type '(unsigned-byte 8))))
+       (setf (aref octets 0) (ldb (byte 8 0) h)
+             (aref octets 1) (ldb (byte 8 8) h))
+       octets))
+    (t
+     (let ((octets (make-array width :element-type '(unsigned-byte 8) :initial-element 0)))
+       (replace octets (if (stringp v) (%utf8-octets v) v))))))
+
+(defun %flba-value (octets spec)
+  "The value of SPEC in the FIXED_LEN_BYTE_ARRAY OCTETS."
+  (case (type-head spec)
+    (:decimal (%decimal-from-be octets))
+    (:float16 (%half-to-single (logior (aref octets 0) (ash (aref octets 1) 8))))
+    (t octets)))
+
 (defun %plain-push (out v physical spec &optional type-length)
   (ecase physical
     (:int32 (%write-i32-vec out (if (eq v :null) 0 v)))
@@ -862,17 +890,7 @@ its metadata."
        (%write-i32-vec out (length o))
        (%append-octets out o)))
     (:fixed-len-byte-array
-     (let ((w (%decimal-flba-width spec type-length)))
-       (cond
-         ((eq (type-head spec) :decimal)
-          (loop for b across (%decimal-be (if (eq v :null) 0 v) w)
-                do (vector-push-extend b out)))
-         (t
-          (let ((o (if (stringp v)
-                       (%utf8-octets v)
-                       v)))
-            (loop for i from 0 below w
-                  do (vector-push-extend (if (< i (length o)) (aref o i) 0) out)))))))))
+     (%append-octets out (%flba-octets v spec (%flba-width spec type-length))))))
 
 (defun %plain-floats (values element-type)
   "The PLAIN octets of the reals VALUES as ELEMENT-TYPE (:f32 or :f64); :null is 0."
@@ -959,14 +977,10 @@ its metadata."
                               (%utf8-string slice)
                               slice))))))
       (:fixed-len-byte-array
-       (let ((w (%decimal-flba-width spec type-length)))
+       (let ((w (%flba-width spec type-length)))
          (loop for i from 0 below count
-               do (let ((slice (subseq buf p (+ p w))))
-                    (incf p w)
-                    (setf (aref out i)
-                          (if (eq (type-head spec) :decimal)
-                              (%decimal-from-be slice)
-                              slice)))))))
+               do (setf (aref out i) (%flba-value (subseq buf p (+ p w)) spec))
+                  (incf p w)))))
     (values out (min p end))))
 
 (defun write-page-header (w page-type uncomp comp &key num-values encoding
@@ -1081,14 +1095,16 @@ its metadata."
     (:plain (plain-encode present physical spec type-length))
     (:delta-binary-packed (encode-delta-binary-packed present))
     (:delta-length-byte-array (encode-delta-length-byte-array present))
-    (:delta-byte-array (encode-delta-byte-array present))
+    (:delta-byte-array (encode-delta-byte-array
+                        (if (eq physical :fixed-len-byte-array)
+                            (map 'vector (lambda (v) (%flba-octets v spec (%flba-width spec type-length))) present)
+                            present)))
     (:byte-stream-split
      (let ((w (ecase physical (:float 4) (:double 8)
-                    (:fixed-len-byte-array
-                     (or (first (type-args spec)) 4)))))
+                    (:fixed-len-byte-array (%flba-width spec type-length)))))
        (encode-byte-stream-split
         (map 'vector
-             (lambda (v) (%plain-one v physical spec))
+             (lambda (v) (plain-encode (vector v) physical spec type-length))
              present)
         w)))
     ((:rle-dictionary :plain-dictionary)
@@ -1179,7 +1195,8 @@ its metadata."
             (setf dict-off t)
             (push :rle-dictionary encodings)
             (setf value-enc (encode-rle-dictionary idxs bw))))
-        (setf value-enc (%encode-values present physical spec enc type-length)))
+        (setf encodings (cons enc encodings)
+              value-enc (%encode-values present physical spec enc type-length)))
     (let* ((rep-bytes (encode-rle-levels reps max-rep))
            (def-bytes (encode-rle-levels defs max-def))
            (payload (let* ((n (+ (length rep-bytes) (length def-bytes) (length value-enc)))
@@ -1237,20 +1254,19 @@ its metadata."
                p)))
     (:delta-byte-array
      (multiple-value-bind (octets p) (decode-delta-byte-array buf start end count)
-       (values (if (eq (type-head spec) :utf8)
-                   (map 'vector (lambda (o)
-                                  (%utf8-string o))
-                        octets)
-                   octets)
+       (values (cond ((eq physical :fixed-len-byte-array)
+                      (map 'vector (lambda (o) (%flba-value o spec)) octets))
+                     ((eq (type-head spec) :utf8) (map 'vector #'%utf8-string octets))
+                     (t octets))
                p)))
     (:byte-stream-split
      (let ((w (ecase physical
                 (:float 4) (:double 8) (:int32 4) (:int64 8)
-                (:fixed-len-byte-array (or (first (type-args spec)) 4)))))
+                (:fixed-len-byte-array (%flba-width spec type-length)))))
        (let ((split (decode-byte-stream-split buf start count w)))
          (values (map 'vector
                       (lambda (bytes)
-                        (aref (plain-decode bytes 0 (length bytes) physical spec 1) 0))
+                        (aref (plain-decode bytes 0 (length bytes) physical spec 1 type-length) 0))
                       split)
                  (+ start (* count w))))))
     ((:rle-dictionary :plain-dictionary)

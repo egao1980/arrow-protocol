@@ -41,3 +41,8 @@ reading of each file (`polars-ipc-test.lisp`).
 field metadata, a struct child's too; non-ASCII, empty and binary values):
 pyarrow 26.0.1, `uv run --with pyarrow==26.0.1 python -I gen-metadata.py <dir>`
 (#22; `metadata-test.lisp` spells the expected values out).
+
+`float16.parquet` (float16 columns with dictionary, PLAIN, BYTE_STREAM_SPLIT
+and DELTA_BYTE_ARRAY pages, and a list<float16>; no `ARROW:schema`): pyarrow
+26.0.1, `uv run --with pyarrow==26.0.1 --with numpy python -I gen-float16.py
+<dir>` (#20; the bit patterns are in `float-bits-test.lisp`).
