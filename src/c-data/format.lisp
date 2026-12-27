@@ -115,33 +115,31 @@
   (unless (cffi:null-pointer-p pointer)
     (let ((pos 0))
       (labels ((i32 () (prog1 (cffi:mem-ref pointer :int32 pos) (incf pos 4)))
-               (str () (let ((len (i32)))
-                         (prog1 (arrow::%foreign-utf8-string (cffi:inc-pointer pointer pos) len)
-                           (incf pos len)))))
-        (loop repeat (i32) collect (let ((k (str))) (cons k (str))))))))
-
-(defun %metadata-alist (metadata)
-  (cond ((hash-table-p metadata)
-         (loop for k being the hash-keys of metadata using (hash-value v) collect (cons k v)))
-        (t metadata)))
+               (bytes ()
+                 (let* ((len (i32))
+                        (octets (make-array len :element-type '(unsigned-byte 8))))
+                   (dotimes (i len octets)
+                     (setf (aref octets i) (cffi:mem-aref pointer :uint8 (+ pos i))))
+                   (incf pos len)
+                   octets)))
+        (loop repeat (i32)
+              collect (let ((key (arrow::%utf8-string (bytes))))
+                        (cons key (arrow::%metadata-value (bytes)))))))))
 
 (defun %encode-metadata (metadata)
-  "Foreign block with METADATA (alist or hash table of strings), or a null pointer."
-  (let ((pairs (%metadata-alist metadata)))
-    (if (null pairs)
-        (cffi:null-pointer)
-        (let* ((octets (mapcar (lambda (p)
-                                 (cons (arrow::%utf8-octets (princ-to-string (car p)))
-                                       (arrow::%utf8-octets (princ-to-string (cdr p)))))
-                               pairs))
-               (size (+ 4 (loop for (k . v) in octets sum (+ 8 (length k) (length v)))))
-               (p (cffi:foreign-alloc :uint8 :count size))
-               (pos 0))
-          (flet ((i32 (x) (setf (cffi:mem-ref p :int32 pos) x) (incf pos 4))
-                 (bytes (v) (loop for b across v do (setf (cffi:mem-aref p :uint8 pos) b) (incf pos))))
-            (i32 (length octets))
-            (loop for (k . v) in octets do (i32 (length k)) (bytes k) (i32 (length v)) (bytes v)))
-          p))))
+  "Foreign block with the alist METADATA (values strings or octets), or a null pointer."
+  (if (null metadata)
+      (cffi:null-pointer)
+      (let* ((octets (loop for (k . v) in metadata
+                           collect (cons (arrow::%utf8-octets k) (arrow::%metadata-octets v))))
+             (size (+ 4 (loop for (k . v) in octets sum (+ 8 (length k) (length v)))))
+             (p (cffi:foreign-alloc :uint8 :count size))
+             (pos 0))
+        (flet ((i32 (x) (setf (cffi:mem-ref p :int32 pos) x) (incf pos 4))
+               (bytes (v) (loop for b across v do (setf (cffi:mem-aref p :uint8 pos) b) (incf pos))))
+          (i32 (length octets))
+          (loop for (k . v) in octets do (i32 (length k)) (bytes k) (i32 (length v)) (bytes v)))
+        p)))
 
 ;;; Schema trees
 
@@ -204,8 +202,10 @@
     (error (c-field-arg cf)))
   (unless (c-field-type cf)              ; a struct with an unsupported child
     (mapc #'%c-field-arrow-field (c-field-children cf)))
-  (arrow:make-arrow-field :name (c-field-name cf) :type (c-field-type cf)
-                          :nullable (c-field-nullable cf) :metadata (c-field-metadata cf)))
+  (arrow::%with-read-metadata
+   (arrow:make-arrow-field :name (c-field-name cf) :type (c-field-type cf)
+                           :nullable (c-field-nullable cf))
+   (c-field-metadata cf)))
 
 (defun %type-c-field (type &key (name "") (nullable t) metadata)
   "The C-FIELD that EXPORT-* produces for arrow-protocol TYPE."

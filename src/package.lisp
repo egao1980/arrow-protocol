@@ -107,6 +107,7 @@
            #:make-arrow-serdes-backend
            #:make-parquet-serdes-backend
            #:use-arrow-serdes-backend
-           #:use-parquet-serdes-backend))
+           #:use-parquet-serdes-backend
+           #:ipc-key-value-metadata))
 
 (in-package #:arrow-protocol)

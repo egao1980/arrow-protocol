@@ -247,8 +247,9 @@
 (defun %schema-of (cf schema)
   (if (arrow:arrow-schema-p schema)
       schema
-      (arrow:make-arrow-schema (mapcar #'%c-field-arrow-field (c-field-children cf))
-                               :metadata (c-field-metadata cf))))
+      (arrow::%with-read-metadata
+       (arrow:make-arrow-schema (mapcar #'%c-field-arrow-field (c-field-children cf)))
+       (c-field-metadata cf))))
 
 (defun import-record-batch (array schema)
   "The C Data struct ArrowArray at ARRAY (moved) as an arrow-record-batch.

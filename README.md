@@ -80,6 +80,22 @@ What is shared and what is copied:
 
 Ownership follows the spec: an imported struct is moved (its `release` set to NULL), every view of it shares one buffer-protocol owner, and the producer's `release` runs exactly once, with the last `release-arrow` (a finalizer is only a backstop, and warns `stack-buffer:buffer-leaked`). An export's `private_data` is a handle-table id; its `release` callback takes a lock, frees and drops references, and never signals, so a consumer may call it from any thread. `offset`, `null_count = -1` and NULL validity buffers are honoured both ways; unsupported formats (intervals, unions, run-end encoded, list views) signal `arrow-unsupported-type` only when that column is imported.
 
+**Metadata** (0.7.0). An alist of strings at three levels, in the places pyarrow uses:
+
+| level | write | read |
+|--|--|--|
+| field | `(make-arrow-field … :metadata '(("description" . "…")))`, struct children too | `arrow-field-metadata` |
+| schema | `(make-arrow-schema fields :metadata …)` | `arrow-schema-metadata` |
+| file | `:key-value-metadata` of `encode`, `encode-parquet`, `encode-ipc` | `parquet-key-value-metadata`, `ipc-key-value-metadata` (footer only, no data decoded) |
+
+- Field and schema metadata go through IPC files and streams, Parquet, the C Data Interface, `:columns` and the table functions. A list's element and a map's key and value have no field in the type, so theirs is dropped.
+- The schema's metadata is in the Parquet footer too, as pyarrow writes it: `(serdes-protocol:encode table :format :parquet)` needs no option for it. `:key-value-metadata` wins for a key in both. Read back, the schema has its own list; a file without `ARROW:schema` gives it the footer's.
+- A value may be octets. IPC and `ARROW:schema` keep them; the Parquet footer holds text, so there they are base64. A value that is not UTF-8 is read as octets.
+- `ARROW:schema` is refused at every level, `ARROW:extension:*` at file and schema level (`arrow-schema-error`). On a field the extension keys are what makes an extension column.
+- An IPC stream has no file level (`arrow-encode-error`).
+- Size: a Parquet footer is under 4 GiB by format, and pyarrow reads one string up to 100 MB by default. Schema metadata counts about 2.3 times (footer, and base64 in `ARROW:schema`).
+- With `:footer-key` the metadata is encrypted with the footer; with `:plaintext-footer` it can be read by anyone.
+
 **Write defaults:** parquet uses dictionary + snappy when `cl-stack-snappy` is loaded, else uncompressed. Nested write is compliant 3-level LIST. Encryption is `AES_GCM_V1` via `crypto-protocol` (`:footer-key`).
 
 Parquet footer field 5 (`key_value_metadata`) stores **`ARROW:schema`** by default — base64 of the IPC schema message, same convention as pyarrow / Arrow C++ `store_schema()`. `:store-schema nil` omits it; decode then uses the SchemaElement tree. Times and timestamps carry the TIME / TIMESTAMP logical types (UTC-adjusted when the timestamp has a time zone), null columns UNKNOWN. As in Arrow C++, `(:time32 :s)` and `(:timestamp :s ...)` are stored in milliseconds and `:date64` as DATE (days); decode converts back to the `ARROW:schema` type (also for pyarrow files: durations stored as plain INT64, decimal32 / 64 / 256 labels). A stored type that does not correspond to the column (or an `ARROW:schema` arrow-protocol cannot read) falls back to the SchemaElement type. `parquet-schema` / `parquet-key-value-metadata` read the footer only.

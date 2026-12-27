@@ -62,7 +62,7 @@
 (defun fbb-string (b string)
   "FlatBuffers string: int32 length, bytes, NUL. Pad after NUL so the
    length word stays 4-aligned with no gap before the bytes."
-  (let* ((octets (%utf8-octets string))
+  (let* ((octets (%metadata-octets string))
          (n (length octets))
          (payload (1+ n))
          (pad (mod (- 4 (mod payload 4)) 4)))

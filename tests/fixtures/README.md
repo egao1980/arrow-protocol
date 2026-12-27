@@ -36,3 +36,8 @@ pyarrow==26.0.1 python -I gen-polars.py <dir>` (#31). polars writes the file's
 leading Schema message with no continuation marker or length; the reader takes
 the schema and blocks from the footer. `polars-ipc.sexp` holds pyarrow's
 reading of each file (`polars-ipc-test.lisp`).
+
+`metadata.parquet`, `metadata.arrow`, `metadata.arrows` (file, schema and
+field metadata, a struct child's too; non-ASCII, empty and binary values):
+pyarrow 26.0.1, `uv run --with pyarrow==26.0.1 python -I gen-metadata.py <dir>`
+(#22; `metadata-test.lisp` spells the expected values out).

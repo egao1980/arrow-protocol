@@ -551,7 +551,7 @@
           (return))
         (case id
           (1 (setf key (tr-string r)))
-          (2 (setf value (tr-string r)))
+          (2 (setf value (%metadata-value (tr-bin r))))
           (t (tr-skip r ty)))))
     (cons key value)))
 
@@ -777,15 +777,20 @@
                ;; that does not correspond keeps the type its values were decoded as
                (push (if restored sf tf) fields)
                (push (or restored a) out)))
-    (values (make-arrow-schema (nreverse fields) :metadata (arrow-schema-metadata stored))
+    (values (%with-read-metadata (make-arrow-schema (nreverse fields)) (arrow-schema-metadata stored))
             (nreverse out))))
 
-(defun %prefer-stored-schema (stored tree)
+(defun %prefer-stored-schema (stored tree kv)
+  "STORED when it matches the columns, else TREE with the footer's list KV as
+its metadata."
   (if (and stored
            (= (length (arrow-schema-fields stored))
               (length (arrow-schema-fields tree))))
       stored
-      tree))
+      (%with-read-metadata tree
+                           (loop for (key . value) in kv
+                                 unless (%reserved-key-p (or key "") nil)
+                                   collect (cons (or key "") (or value ""))))))
 
 ;;; PLAIN
 
@@ -1393,6 +1398,17 @@
           (coerce acc-defs 'vector)
           (coerce acc-reps 'vector))))
 
+(defun %footer-metadata (schema given)
+  "The footer list: SCHEMA's metadata, as Arrow C++ writes it, then GIVEN, which
+wins for a key in both. Parquet holds text only: octets become base64."
+  (let ((given (%metadata-alist given)))
+    (loop for (key . value) in (append (remove-if (lambda (pair)
+                                                    (or (%reserved-key-p (car pair) nil)
+                                                        (assoc (car pair) given :test #'string=)))
+                                                  (arrow-schema-metadata schema))
+                                       given)
+          collect (cons key (if (stringp value) value (%base64-encode value))))))
+
 (defun encode-parquet (table &key (compression nil) (dictionary t) encoding
                        row-group-size
                        footer-key column-keys key-retriever
@@ -1457,8 +1473,8 @@
                      :total-byte-size (loop for c in col-metas sum (getf c :comp))
                      :num-rows nrows))
            (mw (make-tw))
-           (kv (copy-list key-value-metadata)))
-      (when (and store-schema (not (assoc "ARROW:schema" kv :test #'string=)))
+           (kv (%footer-metadata schema key-value-metadata)))
+      (when store-schema
         (push (cons "ARROW:schema"
                     (%base64-encode (%arrow-schema-ipc-bytes schema)))
               kv))
@@ -1582,7 +1598,7 @@
                          (let ((r (find-restart 'continue)))
                            (when r (invoke-restart r))))))
                    (%arrow-schema-from-kv (getf md :key-value-metadata)))))
-    (%prefer-stored-schema stored tree)))
+    (%prefer-stored-schema stored tree (getf md :key-value-metadata))))
 
 (defun decode-parquet (octets &key columns footer-key column-keys key-retriever)
   (multiple-value-bind (md file-aad)
@@ -1629,7 +1645,7 @@
                                (let ((r (find-restart 'continue)))
                                  (when r (invoke-restart r))))))
                          (%arrow-schema-from-kv (getf md :key-value-metadata))))
-               (arrow (%prefer-stored-schema stored tree)))
+               (arrow (%prefer-stored-schema stored tree (getf md :key-value-metadata))))
           (unless (eq arrow tree)
             (multiple-value-setq (arrow arrays) (%reconcile-stored-schema arrow tree arrays)))
           (when want
@@ -1637,7 +1653,7 @@
                                for a in arrays
                                when (member (arrow-field-name f) want :test #'string=)
                                  collect (cons f a)))
-                   (arrow (make-arrow-schema (mapcar #'car keep)))
+                   (arrow (%with-read-metadata (make-arrow-schema (mapcar #'car keep)) (arrow-schema-metadata arrow)))
                    (arrays (mapcar #'cdr keep)))
               (return-from decode-parquet
                 (make-table arrow :columns arrays))))

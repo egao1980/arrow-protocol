@@ -250,6 +250,15 @@
        (subseq octets start end))
    :encoding :utf-8))
 
+(defun %metadata-value (octets)
+  "The metadata value stored as OCTETS: a string, or the octets when they are not UTF-8."
+  (let ((octets (coerce octets 'octets)))
+    (handler-case (%utf8-string octets)
+      (encoding-protocol:encoding-error () octets))))
+
+(defun %metadata-octets (value)
+  (if (stringp value) (%utf8-octets value) value))
+
 (defun %foreign-utf8-string (pointer &optional count)
   "The string of COUNT UTF-8 octets at POINTER; NIL COUNT reads up to a NUL."
   (let ((n (or count (loop for i from 0
