@@ -9,20 +9,21 @@
   (make-array 4 :element-type '(unsigned-byte 8)
               :initial-contents (map 'list #'char-code "PARE")))
 
-(defconstant +t-stop+ 0)
-(defconstant +t-true+ 1)
-(defconstant +t-false+ 2)
-(defconstant +t-byte+ 3)
-(defconstant +t-i16+ 4)
-(defconstant +t-i32+ 5)
-(defconstant +t-i64+ 6)
-(defconstant +t-double+ 7)
-(defconstant +t-bin+ 8)
-(defconstant +t-list+ 9)
-(defconstant +t-set+ 10)
-(defconstant +t-map+ 11)
-(defconstant +t-struct+ 12)
-
+;; At compile time too: TR-SKIP reads them with #.
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defconstant +t-stop+ 0)
+  (defconstant +t-true+ 1)
+  (defconstant +t-false+ 2)
+  (defconstant +t-byte+ 3)
+  (defconstant +t-i16+ 4)
+  (defconstant +t-i32+ 5)
+  (defconstant +t-i64+ 6)
+  (defconstant +t-double+ 7)
+  (defconstant +t-bin+ 8)
+  (defconstant +t-list+ 9)
+  (defconstant +t-set+ 10)
+  (defconstant +t-map+ 11)
+  (defconstant +t-struct+ 12))
 (defstruct tw
   (buf (make-array 256 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
   (last-id 0)
@@ -811,11 +812,7 @@ its metadata."
     out))
 
 (defun %plain-one (v physical spec)
-  (let ((out (make-array 16 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
-    (%plain-push out v physical spec)
-    (let ((b (make-array (length out) :element-type '(unsigned-byte 8))))
-      (replace b out)
-      b)))
+  (plain-encode (vector v) physical spec))
 
 (defun %decimal-flba-width (spec &optional type-length)
   (or type-length
@@ -848,8 +845,6 @@ its metadata."
 
 (defun %plain-push (out v physical spec &optional type-length)
   (ecase physical
-    (:boolean
-     (vector-push-extend (if (eq v t) 1 0) out))
     (:int32 (%write-i32-vec out (if (eq v :null) 0 v)))
     (:int64 (%write-i64-vec out (if (eq v :null) 0 v)))
     (:int96
@@ -860,10 +855,6 @@ its metadata."
             (julian (+ days 2440588)))
        (%write-i64-vec out nanos)
        (%write-i32-vec out julian)))
-    (:float
-     (%write-i32-vec out (if (eq v :null) 0 (%single-float-bits v))))
-    (:double
-     (%write-i64-vec out (if (eq v :null) 0 (%double-float-bits v))))
     (:byte-array
      (let ((o (if (stringp v)
                   (%utf8-octets v)
@@ -883,7 +874,23 @@ its metadata."
             (loop for i from 0 below w
                   do (vector-push-extend (if (< i (length o)) (aref o i) 0) out)))))))))
 
+(defun %plain-floats (values element-type)
+  "The PLAIN octets of the reals VALUES as ELEMENT-TYPE (:f32 or :f64); :null is 0."
+  (let* ((count (length values))
+         (floats (%make-element-vector count element-type))
+         (zero (if (eq element-type :f32) 0f0 0d0))
+         (octets (make-array (* count (stack-buffer:element-size element-type))
+                             :element-type '(unsigned-byte 8))))
+    (dotimes (i count)
+      (let ((v (aref values i)))
+        (setf (aref floats i) (if (eq v :null) zero (float v zero)))))
+    (%elements-to-octets floats octets 0 element-type)
+    octets))
+
 (defun plain-encode (values physical spec &optional type-length)
+  (case physical
+    (:float (return-from plain-encode (%plain-floats values :f32)))
+    (:double (return-from plain-encode (%plain-floats values :f64))))
   (let ((out (make-array 64 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
     (if (eq physical :boolean)
         (let ((n (length values))
@@ -936,15 +943,11 @@ its metadata."
                         (+ (* (- julian 2440588) 86400000000000) nanos))
                   (incf p 12))))
       (:float
-       (loop for i from 0 below count
-             do (let ((bits (%u32le buf p)))
-                  (setf (aref out i) (%bits-single-float bits))
-                  (incf p 4))))
+       (replace out (%octets-to-elements buf p count :f32))
+       (incf p (* 4 count)))
       (:double
-       (loop for i from 0 below count
-             do (progn
-                  (setf (aref out i) (%read-f64-le buf p))
-                  (incf p 8))))
+       (replace out (%octets-to-elements buf p count :f64))
+       (incf p (* 8 count)))
       (:byte-array
        (loop for i from 0 below count
              do (let ((len (%i32le buf p)))
@@ -1085,13 +1088,7 @@ its metadata."
                      (or (first (type-args spec)) 4)))))
        (encode-byte-stream-split
         (map 'vector
-             (lambda (v)
-               (let ((tmp (make-array 16 :element-type '(unsigned-byte 8)
-                                      :adjustable t :fill-pointer 0)))
-                 (%plain-push tmp v physical spec)
-                 (let ((b (make-array (length tmp) :element-type '(unsigned-byte 8))))
-                   (replace b tmp)
-                   b)))
+             (lambda (v) (%plain-one v physical spec))
              present)
         w)))
     ((:rle-dictionary :plain-dictionary)
@@ -1104,10 +1101,10 @@ its metadata."
 (defun %dictionary-key (v)
   (typecase v
     (double-float
-     (let ((b (ldb (byte 64 0) (%double-float-bits v))))
+     (let ((b (binary-protocol:float-bits v 64)))
        (logior (ash (ldb (byte 32 0) b) 32) (ash b -32))))
     (single-float
-     (let ((b (ldb (byte 32 0) (%single-float-bits v))))
+     (let ((b (binary-protocol:float-bits v 32)))
        (logior (ash (ldb (byte 16 0) b) 16) (ash b -16))))
     (t v)))
 

@@ -59,53 +59,7 @@
 
 ;;; IEEE 754 bits
 
-(defun %single-float-bits (x)
-  "Unsigned 32-bit pattern of X as a single-float."
-  (let ((s (float x 1.0f0)))
-    #+sbcl (ldb (byte 32 0) (sb-kernel:single-float-bits s))
-    #-sbcl (cffi:with-foreign-object (p :float)
-             (setf (cffi:mem-ref p :float) s)
-             (cffi:mem-ref p :uint32))))
-
-(defun %double-float-bits (x)
-  "Unsigned 64-bit pattern of X as a double-float."
-  (let ((d (float x 1.0d0)))
-    #+sbcl (logior (ash (ldb (byte 32 0) (sb-kernel:double-float-high-bits d)) 32)
-                   (sb-kernel:double-float-low-bits d))
-    #-sbcl (cffi:with-foreign-object (p :double)
-             (setf (cffi:mem-ref p :double) d)
-             (cffi:mem-ref p :uint64))))
-
-(defun %bits-single-float (bits)
-  "The single-float whose 32-bit pattern is BITS (unsigned or signed)."
-  (let ((u (ldb (byte 32 0) bits)))
-    #+sbcl (sb-kernel:make-single-float (if (logbitp 31 u) (- u (ash 1 32)) u))
-    #-sbcl (cffi:with-foreign-object (p :uint32)
-             (setf (cffi:mem-ref p :uint32) u)
-             (cffi:mem-ref p :float))))
-
-(defun %bits-double-float (bits)
-  "The double-float whose 64-bit pattern is BITS (unsigned or signed)."
-  (let ((u (ldb (byte 64 0) bits)))
-    #+sbcl (let ((hi (ldb (byte 32 32) u)))
-             (sb-kernel:make-double-float (if (logbitp 31 hi) (- hi (ash 1 32)) hi)
-                                          (ldb (byte 32 0) u)))
-    #-sbcl (cffi:with-foreign-object (p :uint64)
-             (setf (cffi:mem-ref p :uint64) u)
-             (cffi:mem-ref p :double))))
-
 ;;; Little-endian scalars (the portable path)
-
-(defun %read-f64-le (octets pos)
-  "The double-float stored little-endian at POS (no 64-bit bignum on SBCL)."
-  #+sbcl
-  (let ((lo (logior (aref octets pos) (ash (aref octets (+ pos 1)) 8)
-                    (ash (aref octets (+ pos 2)) 16) (ash (aref octets (+ pos 3)) 24)))
-        (hi (logior (aref octets (+ pos 4)) (ash (aref octets (+ pos 5)) 8)
-                    (ash (aref octets (+ pos 6)) 16) (ash (aref octets (+ pos 7)) 24))))
-    (sb-kernel:make-double-float (if (logbitp 31 hi) (- hi (ash 1 32)) hi) lo))
-  #-sbcl
-  (%bits-double-float (%read-uint-le octets pos 8)))
 
 (defun %read-uint-le (octets pos size)
   (let ((u 0))
@@ -124,16 +78,16 @@
        (let ((u (%read-uint-le octets pos size))
              (bits (* 8 size)))
          (if (logbitp (1- bits) u) (- u (ash 1 bits)) u)))
-      (:f32 (%bits-single-float (%read-uint-le octets pos 4)))
-      (:f64 (%read-f64-le octets pos)))))
+      (:f32 (binary-protocol:bits-float (%read-uint-le octets pos 4) 32))
+      (:f64 (binary-protocol:bits-float (%read-uint-le octets pos 8) 64)))))
 
 (defun %write-element-le (octets pos element-type value)
   (let ((size (stack-buffer:element-size element-type)))
     (ecase element-type
       ((:u8 :u16 :u32 :u64 :i8 :i16 :i32 :i64)
        (%write-uint-le octets pos size (ldb (byte (* 8 size) 0) value)))
-      (:f32 (%write-uint-le octets pos 4 (%single-float-bits value)))
-      (:f64 (%write-uint-le octets pos 8 (%double-float-bits value))))))
+      (:f32 (%write-uint-le octets pos 4 (binary-protocol:float-bits value 32)))
+      (:f64 (%write-uint-le octets pos 8 (binary-protocol:float-bits value 64))))))
 
 ;;; Bulk copies
 
@@ -202,36 +156,14 @@
 
 (defun %single-to-half (x)
   "IEEE binary16 bits of real X (round to nearest; overflow → infinity)."
-  (let* ((r (rational x))
-         (s (if (minusp r) #x8000 0))
-         (a (abs r)))
-    (if (zerop a)
-        s
-        (multiple-value-bind (m e) (integer-decode-float (float a 1d0))
-          (let ((exp (+ e (integer-length m) -1)))   ; 2^exp <= a < 2^(exp+1)
-            (cond ((> exp 15) (logior s #x7c00))
-                  ((>= exp -14)
-                   (let ((mant (round (* a (expt 2 (- 10 exp))))))
-                     (when (= mant 2048) (setf mant 1024) (incf exp))
-                     (if (> exp 15)
-                         (logior s #x7c00)
-                         (logior s (ash (+ exp 15) 10) (- mant 1024)))))
-                  (t (logior s (round (* a (expt 2 24)))))))))))
+  (handler-case (binary-protocol:float-bits x 16)
+    (floating-point-overflow () (if (minusp x) #xfc00 #x7c00))))
 
 (defun %half-to-single (h)
-  (let ((sign (if (logbitp 15 h) -1 1))
-        (e (ldb (byte 5 10) h))
-        (m (ldb (byte 10 0) h)))
-    (cond ((= e 31) (if (zerop m)
-                        (if (= sign 1)
-                            #+sbcl sb-ext:single-float-positive-infinity
-                            #-sbcl (/ 1f0 0f0)
-                            #+sbcl sb-ext:single-float-negative-infinity
-                            #-sbcl (/ -1f0 0f0))
-                        (error 'arrow-unsupported-type :feature :float16
-                                                             :message "float16 NaN has no Lisp value")))
-          ((zerop e) (* sign (scale-float (float m 1f0) -24)))
-          (t (* sign (scale-float (float (+ 1024 m) 1f0) (- e 25)))))))
+  "The single-float of the binary16 bits H. The way through bits keeps a NaN's
+   payload and cannot trap."
+  (binary-protocol:bits-float
+   (binary-protocol:float-bits (binary-protocol:bits-float h 16) 32) 32))
 
 ;;; UTF-8 text through encoding-protocol. ABCL holds a code point past
 ;;; U+FFFF as a surrogate pair of characters; encoding-protocol maps the
